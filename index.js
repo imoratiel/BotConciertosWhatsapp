@@ -27,6 +27,7 @@ const {
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  jidNormalizedUser,
 } = require('@whiskeysockets/baileys');
 const qrcode             = require('qrcode-terminal');
 const pino               = require('pino');
@@ -34,27 +35,61 @@ const { google }         = require('googleapis');
 const { getAuthenticatedClient } = require('./auth');
 const Groq               = require('groq-sdk');
 
-// ─── Logging dual: consola + archivo ─────────────────────────────────────────
-const LOG_FILE = path.join(__dirname, 'bot.log');
-['log', 'warn', 'error'].forEach((method) => {
-  const orig = console[method].bind(console);
-  console[method] = (...args) => {
-    orig(...args);
-    const line = `[${new Date().toISOString()}] ${args.map(a =>
-      typeof a === 'object' ? JSON.stringify(a) : String(a)
-    ).join(' ')}\n`;
-    fs.appendFileSync(LOG_FILE, line);
-  };
-});
-
-const SESSION_DIR = path.join(__dirname, '.baileys_auth');
-
-
 // ─── Variables de entorno ─────────────────────────────────────────────────────
 const TIMEZONE    = process.env.TIMEZONE            || 'Europe/Madrid';
 const GROUP_ID    = process.env.WHATSAPP_GROUP_ID   || '';
 const CALENDAR_ID = process.env.GOOGLE_CALENDAR_ID  || 'primary';
 const GROQ_API_KEY = process.env.GROQ_API_KEY       || '';
+// Modelos de Groq configurables: si Groq retira uno, basta con cambiar el .env
+const GROQ_TEXT_MODEL   = process.env.GROQ_TEXT_MODEL   || 'qwen/qwen3.8-27b';
+const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b';
+// URL de ping para un monitor externo (p. ej. healthchecks.io). Opcional.
+const HEALTHCHECK_URL   = process.env.HEALTHCHECK_URL   || '';
+// Avisos al chat "Mensajes a ti mismo" (arranque, errores, Groq caído). Por defecto activo.
+const ADMIN_NOTIFY      = process.env.ADMIN_NOTIFY !== 'false';
+
+// ─── Logging: consola + archivo + buffer en memoria (para !log) ──────────────
+const LOG_FILE        = path.join(__dirname, 'bot.log');
+const LOG_BUFFER_SIZE = 300;
+const logBuffer       = []; // { ts, level, text }
+
+['log', 'warn', 'error'].forEach((method) => {
+  const orig = console[method].bind(console);
+  console[method] = (...args) => {
+    orig(...args);
+    const text = args.map(a =>
+      typeof a === 'object' ? JSON.stringify(a) : String(a)
+    ).join(' ');
+    try { fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${text}\n`); } catch { /* disco lleno, etc. */ }
+    const trimmed = text.trim();
+    if (trimmed) {
+      logBuffer.push({ ts: Date.now(), level: method, text: trimmed });
+      if (logBuffer.length > LOG_BUFFER_SIZE) logBuffer.shift();
+    }
+  };
+});
+
+const SESSION_DIR = path.join(__dirname, '.baileys_auth');
+
+// ─── Estado del bot (para !estado y monitorización) ──────────────────────────
+const botState = {
+  startedAt:        Date.now(),
+  connection:       'connecting', // connecting | open | closed | loggedOut
+  connectedAt:      null,
+  disconnectedAt:   null,
+  reconnects:       0,
+  lastMessageAt:    null, // último mensaje recibido del grupo
+  lastEventAt:      null, // último concierto detectado
+  eventsDetected:   0,
+  eventsCreated:    0,
+  errors:           0,
+  lastError:        null, // { at, text }
+  groqCheck:        null, // { at, ok, details: [{ model, ok, info }] }
+};
+
+let currentSock = null; // socket activo (se reemplaza en cada reconexión)
+let selfJids    = new Set(); // JIDs de "Mensajes a ti mismo" (número y LID)
+let notifyJid   = null;
 
 // ─── Cliente Groq (singleton) ─────────────────────────────────────────────────
 const groq = GROQ_API_KEY ? new Groq({ apiKey: GROQ_API_KEY }) : null;
@@ -197,6 +232,8 @@ function formatEventForConfirmation(eventData) {
   ];
   if (eventData.venue) lines.push(`📍 *Recinto:* ${eventData.venue}`);
   lines.push(``);
+  if (calendarName) lines.push(`🗓️ *Calendario:* ${calendarName}`);
+  lines.push(``);
   lines.push(`¿Lo añado al calendario? Responde *sí* para confirmar o *no* para cancelar.`);
   lines.push(`Si algo no es correcto, escribe los datos correctos y lo ajustaré.`);
   return lines.join('\n');
@@ -226,6 +263,7 @@ async function handleConfirmationReply(sock, chatId, replyText, pending, quotedM
       `📅 *Inicio:* ${pending.eventData.startDateTime}\n` +
       `🔚 *Fin:*   ${pending.eventData.endDateTime}\n` +
       `🔗 ${eventLink}`;
+    botState.eventsCreated++;
     console.log('[bot] ✅ Confirmado y agendado:', pending.eventData.summary);
     await humanDelay(1, 3);
     await sock.sendMessage(chatId, { text: successMsg }, { quoted: quotedMsg }).catch(() => {});
@@ -255,9 +293,20 @@ async function handleConfirmationReply(sock, chatId, replyText, pending, quotedM
 }
 
 function parseGroqResponse(rawText) {
-  const clean = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
-  if (clean === 'null' || clean === '') return null;
-  return JSON.parse(clean);
+  const clean = rawText
+    .replace(/<think>[\s\S]*?<\/think>/gi, '') // modelos con razonamiento (Qwen, etc.)
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+  if (clean === '' || /^null\.?$/i.test(clean)) return null;
+  try {
+    return JSON.parse(clean);
+  } catch (err) {
+    // Último recurso: extraer el primer objeto JSON del texto
+    const match = clean.match(/\{[\s\S]*\}/);
+    if (match) return JSON.parse(match[0]);
+    throw err;
+  }
 }
 
 function extractUrls(text) {
@@ -299,8 +348,8 @@ async function parseImageWithGroq(media, captionText = '') {
   const prompt = concertPrompt(todayStr, extra) + '\n\nAnaliza la imagen adjunta.';
 
   const response = await groq.chat.completions.create({
-    model: 'meta-llama/llama-4-scout-17b-16e-instruct',
-    max_tokens: 512,
+    model: GROQ_VISION_MODEL,
+    max_tokens: 1024,
     messages: [{
       role: 'user',
       content: [
@@ -317,7 +366,7 @@ async function parseImageWithGroq(media, captionText = '') {
   try { parsed = parseGroqResponse(rawText); }
   catch (e) { throw new Error(`Respuesta no válida de Groq: ${rawText}`); }
 
-  if (!parsed) throw new Error('Groq indica que la imagen no es un cartel de concierto.');
+  if (!parsed) return null; // no es un cartel de concierto (no es un error)
 
   const result = buildEventFromJson(
     parsed,
@@ -342,8 +391,8 @@ async function parseTextWithGroq(text) {
   const prompt = concertPrompt(todayStr, extra);
 
   const response = await groq.chat.completions.create({
-    model: 'llama-3.3-70b-versatile',
-    max_tokens: 512,
+    model: GROQ_TEXT_MODEL,
+    max_tokens: 1024,
     messages: [{ role: 'user', content: prompt }],
   });
 
@@ -363,6 +412,7 @@ async function parseTextWithGroq(text) {
 // ─── Google Calendar ──────────────────────────────────────────────────────────
 
 let calendarClient = null;
+let calendarName   = null; // nombre legible del calendario, resuelto al arrancar
 
 function getCalendar() {
   if (!calendarClient) {
@@ -370,6 +420,17 @@ function getCalendar() {
     calendarClient = google.calendar({ version: 'v3', auth });
   }
   return calendarClient;
+}
+
+async function resolveCalendarName() {
+  try {
+    const res  = await getCalendar().calendars.get({ calendarId: CALENDAR_ID });
+    calendarName = res.data.summary || CALENDAR_ID;
+    console.log(`[calendar] 📅 Calendario activo: "${calendarName}"`);
+  } catch (err) {
+    console.warn('[calendar] ⚠️  No se pudo obtener el nombre del calendario:', err.message);
+    calendarName = CALENDAR_ID;
+  }
 }
 
 async function createCalendarEvent(eventData) {
@@ -444,9 +505,253 @@ async function isDuplicateEvent(summary, startDateTime, artist) {
   }
 }
 
+// ─── Monitorización: utilidades ───────────────────────────────────────────────
+
+function formatAgo(ts) {
+  if (!ts) return 'nunca';
+  const s = Math.round((Date.now() - ts) / 1000);
+  if (s < 60)    return `hace ${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60)    return `hace ${m} min`;
+  const h = Math.floor(m / 60);
+  if (h < 48)    return `hace ${h}h ${m % 60}min`;
+  return `hace ${Math.floor(h / 24)}d ${h % 24}h`;
+}
+
+function formatClock(ts, withDate = false) {
+  const opts = { timeZone: TIMEZONE, hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false };
+  if (withDate) Object.assign(opts, { day: '2-digit', month: '2-digit' });
+  return new Date(ts).toLocaleString('es-ES', opts);
+}
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label}: timeout (${ms / 1000}s)`)), ms); }),
+  ]).finally(() => clearTimeout(timer));
+}
+
+/** Comprueba que los modelos configurados existen y están activos en Groq (no gasta tokens). */
+async function checkGroqModels() {
+  const models  = [...new Set([GROQ_TEXT_MODEL, GROQ_VISION_MODEL])];
+  const details = [];
+  for (const model of models) {
+    if (!groq) { details.push({ model, ok: false, info: 'GROQ_API_KEY no configurada' }); continue; }
+    try {
+      const m = await withTimeout(groq.models.retrieve(model), 10_000, 'Groq');
+      const ok = m.active !== false;
+      details.push({ model, ok, info: ok ? 'activo' : 'modelo inactivo' });
+    } catch (err) {
+      const info = err.status === 404 ? 'modelo retirado o inexistente' : (err.message || String(err)).slice(0, 120);
+      details.push({ model, ok: false, info });
+    }
+  }
+  botState.groqCheck = { at: Date.now(), ok: details.every(d => d.ok), details };
+  return botState.groqCheck;
+}
+
+/** Comprueba acceso a Google Calendar (detecta token caducado / revocado).
+ *  Usa events.list porque el token solo tiene scope calendar.events. */
+async function checkCalendar() {
+  try {
+    await withTimeout(getCalendar().events.list({
+      calendarId: CALENDAR_ID, maxResults: 1, timeMin: new Date().toISOString(),
+    }), 10_000, 'Calendar');
+    return { ok: true, info: `"${calendarName || CALENDAR_ID}"` };
+  } catch (err) {
+    const msg = err.response?.data?.error_description || err.response?.data?.error?.message || err.message;
+    return { ok: false, info: String(msg).slice(0, 120) };
+  }
+}
+
+// ─── Avisos al administrador ("Mensajes a ti mismo") ─────────────────────────
+
+const notifyThrottle = new Map(); // clave → timestamp del último aviso
+const NOTIFY_THROTTLE_MS = 30 * 60 * 1000;
+
+async function notifyAdmin(text, throttleKey = null) {
+  if (!ADMIN_NOTIFY || !currentSock || !notifyJid || botState.connection !== 'open') return;
+  if (throttleKey) {
+    const last = notifyThrottle.get(throttleKey);
+    if (last && Date.now() - last < NOTIFY_THROTTLE_MS) return;
+    notifyThrottle.set(throttleKey, Date.now());
+  }
+  try {
+    await currentSock.sendMessage(notifyJid, { text });
+  } catch (err) {
+    console.warn('[notify] ⚠️  No se pudo enviar aviso:', err.message);
+  }
+}
+
+function recordError(context, err) {
+  const text = `${context}: ${err?.message || err}`;
+  botState.errors++;
+  botState.lastError = { at: Date.now(), text };
+  console.error(`[bot] ❌ ${text}`);
+  notifyAdmin(`⚠️ *Error en el bot*\n${text}\n\nEscribe *!errores* para ver más.`, `err:${text.slice(0, 80)}`);
+}
+
+// ─── Comandos de administración (!estado, !log, !errores, !ayuda) ───────────
+
+async function buildStatusMessage({ testMode = false } = {}) {
+  const [groqRes, calRes] = await Promise.all([checkGroqModels(), checkCalendar()]);
+
+  const waOk  = testMode || botState.connection === 'open';
+  const allOk = waOk && groqRes.ok && calRes.ok;
+
+  const lines = [
+    `🤖 *Estado del bot* — ${allOk ? '✅ todo OK' : '⚠️ hay problemas'}`,
+    ``,
+    `⏱️ Arrancado ${formatAgo(botState.startedAt)} (${formatClock(botState.startedAt, true)})`,
+    testMode
+      ? `📶 WhatsApp: modo test (servidor HTTP)`
+      : `📶 WhatsApp: ${botState.connection === 'open' ? '✅ conectado' : '❌ ' + botState.connection} ${formatAgo(botState.connectedAt)} · ${botState.reconnects} reconexiones`,
+  ];
+
+  for (const d of groqRes.details) {
+    const role = [d.model === GROQ_TEXT_MODEL && 'texto', d.model === GROQ_VISION_MODEL && 'visión'].filter(Boolean).join('+');
+    lines.push(`🧠 Groq ${role}: ${d.ok ? '✅' : '❌'} ${d.model}${d.ok ? '' : ` — ${d.info}`}`);
+  }
+  lines.push(`📅 Calendar: ${calRes.ok ? '✅' : '❌'} ${calRes.info}`);
+  lines.push(``);
+  lines.push(`📨 Último mensaje del grupo: ${formatAgo(botState.lastMessageAt)}`);
+  lines.push(`🎵 Conciertos detectados: ${botState.eventsDetected} · agendados: ${botState.eventsCreated}`);
+  lines.push(`⏳ Confirmaciones pendientes: ${pendingConfirmations.size}`);
+  if (botState.lastError) {
+    lines.push(`⚠️ Errores: ${botState.errors} · último ${formatAgo(botState.lastError.at)}:`);
+    lines.push(`   ${botState.lastError.text.slice(0, 200)}`);
+  } else {
+    lines.push(`✅ Sin errores desde el arranque`);
+  }
+  lines.push(`🩺 Healthcheck externo: ${HEALTHCHECK_URL ? 'configurado' : 'no configurado'}`);
+  return lines.join('\n');
+}
+
+function formatLogLines(entries) {
+  if (!entries.length) return '(vacío)';
+  const icon = { log: ' ', warn: '⚠', error: '✖' };
+  return entries.map(e => {
+    const text = e.text.replace(/\s+/g, ' ').slice(0, 180);
+    return `${formatClock(e.ts)} ${icon[e.level]} ${text}`;
+  }).join('\n');
+}
+
+const COMMANDS = {
+  estado:  'status', status: 'status', ping: 'status',
+  log:     'log',    logs:   'log',
+  errores: 'errors', errors: 'errors',
+  ayuda:   'help',   help:   'help',
+};
+
+/** Devuelve { cmd, rawCmd, rawArg } si el texto es un comando conocido, o null. */
+function parseCommand(body) {
+  if (!body || !body.startsWith('!')) return null;
+  const [rawCmd, rawArg] = body.slice(1).trim().split(/\s+/);
+  const cmd = COMMANDS[(rawCmd || '').toLowerCase()];
+  return cmd ? { cmd, rawCmd, rawArg } : null;
+}
+
+async function handleCommand(sock, chatId, body, quotedMsg, { testMode = false } = {}) {
+  const parsed = parseCommand(body);
+  if (!parsed) return false;
+  const { cmd, rawCmd, rawArg } = parsed;
+
+  console.log(`[cmd] 🛠️  Comando recibido: !${rawCmd}${rawArg ? ' ' + rawArg : ''}`);
+  let reply;
+
+  if (cmd === 'status') {
+    reply = await buildStatusMessage({ testMode });
+
+  } else if (cmd === 'log') {
+    const n = Math.min(Math.max(parseInt(rawArg) || 20, 1), 80);
+    // Excluir las propias líneas del comando para no ensuciar la salida
+    const entries = logBuffer.filter(e => !e.text.startsWith('[cmd]')).slice(-n);
+    reply = `📜 *Últimas ${entries.length} líneas del log*\n\`\`\`\n${formatLogLines(entries)}\n\`\`\``;
+
+  } else if (cmd === 'errors') {
+    const n = Math.min(Math.max(parseInt(rawArg) || 15, 1), 50);
+    const entries = logBuffer.filter(e => e.level !== 'log').slice(-n);
+    reply = entries.length
+      ? `⚠️ *Últimos ${entries.length} avisos/errores*\n\`\`\`\n${formatLogLines(entries)}\n\`\`\``
+      : `✅ No hay avisos ni errores en el log reciente (${logBuffer.length} líneas en memoria).`;
+
+  } else {
+    reply =
+      `🛠️ *Comandos del bot*\n` +
+      `*!estado* — estado de WhatsApp, Groq y Calendar (comprobación en directo)\n` +
+      `*!log [N]* — últimas N líneas del log (por defecto 20, máx. 80)\n` +
+      `*!errores [N]* — últimos avisos y errores\n` +
+      `*!ayuda* — esta ayuda`;
+  }
+
+  await humanDelay(1, 3);
+  await sock.sendMessage(chatId, { text: reply }, { quoted: quotedMsg }).catch(err =>
+    console.warn('[cmd] ⚠️  No se pudo responder:', err.message)
+  );
+  return true;
+}
+
+// ─── Monitorización periódica + healthcheck externo ──────────────────────────
+
+const HEALTHCHECK_INTERVAL_MS = 5 * 60 * 1000;
+const GROQ_CHECK_INTERVAL_MS  = 60 * 60 * 1000;
+
+async function pingHealthcheck() {
+  if (!HEALTHCHECK_URL) return;
+  // Si WhatsApp no está conectado NO se hace ping → el monitor externo avisa al vencer el plazo
+  if (botState.connection !== 'open') return;
+  const groqFailed = botState.groqCheck && !botState.groqCheck.ok;
+  const url  = HEALTHCHECK_URL.replace(/\/+$/, '') + (groqFailed ? '/fail' : '');
+  const body = groqFailed
+    ? 'Groq: ' + botState.groqCheck.details.filter(d => !d.ok).map(d => `${d.model} (${d.info})`).join(', ')
+    : 'ok';
+  try {
+    await fetch(url, { method: 'POST', body, signal: AbortSignal.timeout(10_000) });
+  } catch (err) {
+    console.warn('[health] ⚠️  Ping fallido:', err.message);
+  }
+}
+
+async function periodicGroqCheck() {
+  const wasOk = botState.groqCheck ? botState.groqCheck.ok : true;
+  const res   = await checkGroqModels();
+  if (!res.ok) {
+    const bad = res.details.filter(d => !d.ok).map(d => `• ${d.model}: ${d.info}`).join('\n');
+    console.error(`[groq] ❌ Problema con los modelos:\n${bad}`);
+    if (wasOk) notifyAdmin(`🧠❌ *Groq no funciona*\n${bad}\n\nCambia GROQ_TEXT_MODEL / GROQ_VISION_MODEL en el .env.`);
+  } else if (!wasOk) {
+    console.log('[groq] ✅ Modelos de nuevo operativos.');
+    notifyAdmin('🧠✅ Groq vuelve a funcionar.');
+  }
+  await pingHealthcheck();
+}
+
+let monitoringStarted = false;
+function startMonitoring() {
+  if (monitoringStarted) return;
+  monitoringStarted = true;
+  setInterval(pingHealthcheck, HEALTHCHECK_INTERVAL_MS).unref();
+  setInterval(periodicGroqCheck, GROQ_CHECK_INTERVAL_MS).unref();
+}
+
+process.on('unhandledRejection', (reason) => recordError('Promesa no gestionada', reason));
+
 // ─── Procesamiento de mensajes ────────────────────────────────────────────────
 
-async function handleMessage(sock, msg) {
+/** Marca un mensaje como procesado. Devuelve false si ya lo estaba. */
+function markProcessed(msgId) {
+  if (!msgId) return true;
+  if (processedIds[msgId]) {
+    console.log(`[dedup] ⏭️  Mensaje ya procesado, ignorando: ${msgId}`);
+    return false;
+  }
+  processedIds[msgId] = Date.now();
+  processedIds = saveProcessedIds(processedIds);
+  return true;
+}
+
+async function handleMessage(sock, msg, { testMode = false } = {}) {
   try {
     const { key, message: waMessage, pushName } = msg;
 
@@ -455,23 +760,10 @@ async function handleMessage(sock, msg) {
     const chatId = key.remoteJid;
     const fromMe = key.fromMe;
 
-    // ── Filtro: solo el grupo vigilado ────────────────────────────────────────
-    console.log(`[debug] mensaje de chatId: ${chatId} | GROUP_ID: ${GROUP_ID} | match: ${chatId === GROUP_ID}`);
-    if (!GROUP_ID || chatId !== GROUP_ID) return;
-
-    // ── Ignorar mensajes propios del bot ─────────────────────────────────────
-    if (fromMe) return;
-
-    // ── Deduplicación ─────────────────────────────────────────────────────────
-    const msgId = key.id;
-    if (msgId) {
-      if (processedIds[msgId]) {
-        console.log(`[dedup] ⏭️  Mensaje ya procesado, ignorando: ${msgId}`);
-        return;
-      }
-      processedIds[msgId] = Date.now();
-      processedIds = saveProcessedIds(processedIds);
-    }
+    // ── Filtro: solo el grupo vigilado o el chat "Mensajes a ti mismo" ────────
+    const isGroup    = !!GROUP_ID && chatId === GROUP_ID;
+    const isSelfChat = selfJids.has(chatId);
+    if (!isGroup && !isSelfChat) return;
 
     // ── Extraer body y tipo ───────────────────────────────────────────────────
     const isImage = !!waMessage.imageMessage;
@@ -481,6 +773,24 @@ async function handleMessage(sock, msg) {
       (isImage ? waMessage.imageMessage?.caption : '') ||
       ''
     ).trim();
+
+    // ── Comandos (!estado, !log...) — se aceptan también si los envías tú ────
+    // Las respuestas del bot nunca empiezan por "!", así que no hay bucles.
+    if (!isImage && parseCommand(body)) {
+      if (markProcessed(key.id)) await handleCommand(sock, chatId, body, msg, { testMode });
+      return;
+    }
+
+    // En el chat contigo mismo solo se atienden comandos
+    if (!isGroup) return;
+
+    // ── Ignorar mensajes propios del bot ─────────────────────────────────────
+    if (fromMe) return;
+
+    // ── Deduplicación ─────────────────────────────────────────────────────────
+    if (!markProcessed(key.id)) return;
+
+    botState.lastMessageAt = Date.now();
 
     const senderName = pushName || (fromMe ? 'Tú' : 'Desconocido');
     const urls       = extractUrls(body);
@@ -527,6 +837,9 @@ async function handleMessage(sock, msg) {
       return;
     }
 
+    botState.eventsDetected++;
+    botState.lastEventAt = Date.now();
+
     // ── Comprobar duplicado antes de pedir confirmación ───────────────────────
     const existing = await isDuplicateEvent(eventData.summary, eventData.startDateTime, eventData.artist);
     if (existing) {
@@ -549,7 +862,7 @@ async function handleMessage(sock, msg) {
     await sock.sendMessage(chatId, { text: confirmMsg }, { quoted: msg }).catch(() => {});
 
   } catch (err) {
-    console.error('[bot] ❌ Error:', err.message);
+    recordError('Procesando mensaje', err);
   }
 }
 
@@ -583,14 +896,38 @@ async function startBot() {
     }
 
     if (connection === 'open') {
-      // Comprobar IPs de Groq al arrancar y cada 6 horas
-      // checkGroqIPs(sock);
-      // setInterval(() => checkGroqIPs(sock), 6 * 60 * 60 * 1000);
+      const isFirstConnection = !botState.connectedAt;
+      const downtimeMs = botState.disconnectedAt ? Date.now() - botState.disconnectedAt : 0;
 
+      currentSock = sock;
+      botState.connection     = 'open';
+      botState.connectedAt    = Date.now();
+      botState.disconnectedAt = null;
+
+      // JIDs del chat "Mensajes a ti mismo" (número de teléfono y LID)
+      notifyJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : null;
+      selfJids  = new Set([sock.user?.id, sock.user?.lid].filter(Boolean).map(jidNormalizedUser));
+
+      await resolveCalendarName();
       console.log('\n[whatsapp] ✅ Bot conectado y listo.');
       console.log(`[whatsapp]    Grupo vigilado  : ${GROUP_ID || '(ninguno configurado)'}`);
-      console.log(`[whatsapp]    Calendario      : ${CALENDAR_ID}`);
+      console.log(`[whatsapp]    Calendario      : ${calendarName || CALENDAR_ID}`);
+      console.log(`[whatsapp]    Groq            : texto=${GROQ_TEXT_MODEL} visión=${GROQ_VISION_MODEL}`);
+      console.log(`[whatsapp]    Avisos admin    : ${ADMIN_NOTIFY ? notifyJid : 'desactivados'}`);
       console.log('[whatsapp]    Escuchando mensajes...\n');
+
+      if (isFirstConnection) {
+        const groqRes = await checkGroqModels();
+        const groqLine = groqRes.ok
+          ? `🧠 Groq: ✅ ${[...new Set([GROQ_TEXT_MODEL, GROQ_VISION_MODEL])].join(', ')}`
+          : `🧠 Groq: ❌ ${groqRes.details.filter(d => !d.ok).map(d => `${d.model} (${d.info})`).join(', ')}`;
+        if (!groqRes.ok) console.error(`[groq] ❌ ${groqLine}`);
+        notifyAdmin(`✅ *Bot de conciertos arrancado*\n${groqLine}\n📅 Calendar: ${calendarName}\n\nEscribe *!estado* aquí o en el grupo para comprobarlo.`);
+        startMonitoring();
+        pingHealthcheck();
+      } else if (downtimeMs > 2 * 60 * 1000) {
+        notifyAdmin(`🔄 Bot reconectado a WhatsApp tras ${Math.round(downtimeMs / 60000)} min desconectado.`);
+      }
 
       // Listar grupos disponibles para facilitar la configuración de WHATSAPP_GROUP_ID
       try {
@@ -611,8 +948,13 @@ async function startBot() {
       const code            = lastDisconnect?.error?.output?.statusCode;
       const shouldReconnect = code !== DisconnectReason.loggedOut;
       console.warn(`[whatsapp] ⚠️  Conexión cerrada (código: ${code}). Reconectar: ${shouldReconnect}`);
+      if (sock === currentSock || !currentSock) {
+        botState.connection = shouldReconnect ? 'closed' : 'loggedOut';
+        botState.disconnectedAt = botState.disconnectedAt || Date.now();
+      }
       if (shouldReconnect) {
-        setTimeout(() => startBot(), 5_000);
+        botState.reconnects++;
+        setTimeout(() => startBot().catch(err => recordError('Reconectando a WhatsApp', err)), 5_000);
       } else {
         console.error('[whatsapp] ❌ Sesión cerrada (loggedOut). Borra .baileys_auth/ y reinicia.');
       }
@@ -650,10 +992,34 @@ if (process.env.TEST_PORT) {
   const http = require('http');
   const PORT = parseInt(process.env.TEST_PORT);
 
-  http.createServer((req, res) => {
+  http.createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/status') {
+      const text = await buildStatusMessage({ testMode: !!process.env.TEST_ONLY });
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ state: botState, text }, null, 2));
+      return;
+    }
+
+    if (req.method === 'GET' && req.url === '/pending') {
+      // Endpoint auxiliar: muestra confirmaciones pendientes
+      const state = {};
+      for (const [chatId, p] of pendingConfirmations.entries()) {
+        state[chatId] = {
+          summary:   p.eventData.summary,
+          date:      p.eventData.startDateTime.slice(0, 10),
+          time:      p.eventData.startDateTime.slice(11, 16),
+          venue:     p.eventData.venue,
+          expiresIn: Math.round((p.expiresAt - Date.now()) / 1000) + 's',
+        };
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ pending: state }, null, 2));
+      return;
+    }
+
     if (req.method !== 'POST' || req.url !== '/test') {
       res.writeHead(200);
-      res.end('WhatsApp Bot v2 — test server OK. POST /test {"text":"..."}');
+      res.end('WhatsApp Bot — test server.\n  POST /test {"text":"..."}\n  GET  /pending\n  GET  /status');
       return;
     }
 
@@ -663,6 +1029,8 @@ if (process.env.TEST_PORT) {
       try {
         const { text = '' } = JSON.parse(raw || '{}');
 
+        const botResponses = [];
+
         // Objeto mínimo que imita un mensaje de Baileys
         const fakeMsg = {
           key: {
@@ -671,21 +1039,23 @@ if (process.env.TEST_PORT) {
             id:        `TEST_${Date.now()}`,
           },
           message:  { conversation: text },
-          pushName: '🤖 TestUser',
+          pushName: '🧪 TestUser',
         };
 
-        // Sock falso con sendMessage simulado
+        // Sock falso que captura las respuestas del bot
         const fakeSock = {
-          sendMessage: async (_jid, { text: t }) => {
-            console.log('\n[test] 🤖 El bot respondería:\n' + t + '\n');
+          sendMessage: async (_jid, payload) => {
+            const t = payload.text || JSON.stringify(payload);
+            console.log('\n[test] 🤖 Bot:\n' + t + '\n');
+            botResponses.push(t);
           },
         };
 
-        console.log(`\n[test] 🧪 Simulando mensaje: "${text.slice(0, 80)}"`);
-        await handleMessage(fakeSock, fakeMsg);
+        console.log(`\n[test] 👤 Usuario: "${text.slice(0, 100)}"`);
+        await handleMessage(fakeSock, fakeMsg, { testMode: true });
 
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true }));
+        res.end(JSON.stringify({ ok: true, botResponses }, null, 2));
       } catch (err) {
         console.error('[test] ❌', err.message);
         res.writeHead(500);
@@ -693,11 +1063,19 @@ if (process.env.TEST_PORT) {
       }
     });
   }).listen(PORT, () => {
-    console.log(`[test] 🧪 Servidor de pruebas escuchando en http://localhost:${PORT}/test\n`);
+    console.log(`[test] 🧪 Servidor de pruebas en http://localhost:${PORT}`);
+    console.log(`[test]    POST /test {"text":"..."}  — enviar mensaje`);
+    console.log(`[test]    GET  /pending              — ver confirmaciones pendientes`);
+    console.log(`[test]    GET  /status               — estado del bot\n`);
   });
 }
 
-startBot().catch(err => {
-  console.error('[startup] ❌ Error fatal al iniciar Baileys:', err.message);
-  process.exit(1);
-});
+if (process.env.TEST_ONLY) {
+  console.log('[startup] 🧪 Modo TEST_ONLY activo — sin conexión a WhatsApp.\n');
+  resolveCalendarName();
+} else {
+  startBot().catch(err => {
+    console.error('[startup] ❌ Error fatal al iniciar Baileys:', err.message);
+    process.exit(1);
+  });
+}

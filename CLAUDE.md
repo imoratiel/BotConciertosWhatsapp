@@ -31,9 +31,12 @@ Bot de Node.js que escucha un grupo de WhatsApp y agenda automáticamente concie
 | `GOOGLE_TOKEN_PATH` | Ruta donde se guarda el token | `./token.json` |
 | `GOOGLE_CALENDAR_ID` | ID del calendario destino | `primary` |
 | `GROQ_API_KEY` | Clave de API de Groq para IA | requerido |
+| `GROQ_TEXT_MODEL` | Modelo Groq para texto/links | `qwen/qwen3.8-27b` |
+| `GROQ_VISION_MODEL` | Modelo Groq para imágenes | `qwen/qwen3.8-27b` |
+| `HEALTHCHECK_URL` | URL de ping para monitor externo (healthchecks.io) | — |
+| `ADMIN_NOTIFY` | Avisos al chat "Mensajes a ti mismo" | `true` |
 | `TEST_PORT` | Puerto para servidor HTTP de pruebas (opcional) | — |
 
-> Nota: `.env.example` menciona `MISTRAL_API_KEY` pero el código usa `GROQ_API_KEY` (Groq SDK). Usar `GROQ_API_KEY`.
 
 ## Comandos
 
@@ -57,8 +60,12 @@ Invoke-RestMethod -Uri http://localhost:3099/test -Method POST `
 
 ## Modelos de Groq usados
 
-- **Imágenes** (carteles): `meta-llama/llama-4-scout-17b-16e-instruct` (vision)
-- **Texto y links**: `llama-3.3-70b-versatile`
+- **Imágenes** (carteles) y **texto/links**: `qwen/qwen3.8-27b` (configurable con `GROQ_VISION_MODEL` / `GROQ_TEXT_MODEL`)
+- Los antiguos `llama-3.3-70b-versatile` y `meta-llama/llama-4-scout-17b-16e-instruct` fueron retirados por Groq (nov 2026)
+
+## Comandos de WhatsApp
+
+`!estado`, `!log [N]`, `!errores [N]`, `!ayuda` — en el grupo o en "Mensajes a ti mismo". Se aceptan aunque los envíe la propia cuenta del bot (`fromMe`).
 
 ## Reglas de extracción de eventos (prompt)
 

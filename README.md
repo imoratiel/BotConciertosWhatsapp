@@ -7,9 +7,9 @@ Bot de Node.js que escucha un grupo de WhatsApp y agenda automáticamente concie
 1. Se conecta a WhatsApp vía `@whiskeysockets/baileys` (WebSocket nativo, sin browser) con sesión persistente en `.baileys_auth/`
 2. Escucha únicamente el grupo configurado en `WHATSAPP_GROUP_ID`
 3. Cuando llega un mensaje, lo clasifica y lo manda a **Groq**:
-   - **Imagen** → modelo de visión (Llama 4 Scout) lee el cartel
+   - **Imagen** → modelo de visión (Qwen 3.8, configurable con `GROQ_VISION_MODEL`) lee el cartel
    - **Link** → scraping de la página + análisis de texto
-   - **Texto** → análisis directo (Llama 3.3)
+   - **Texto** → análisis directo (Qwen 3.8, configurable con `GROQ_TEXT_MODEL`)
 4. La IA extrae: artista, recinto, ciudad, fecha y hora en formato JSON
 5. Comprueba duplicados en Google Calendar (por artista + día)
 6. Si no existe, crea el evento y responde en el chat con confirmación
@@ -60,6 +60,10 @@ cp .env.example .env
 | `GOOGLE_TOKEN_PATH` | Ruta al `token.json` | `./token.json` |
 | `GOOGLE_CALENDAR_ID` | ID del calendario destino | `primary` |
 | `GROQ_API_KEY` | Clave de API de Groq | requerido |
+| `GROQ_TEXT_MODEL` | Modelo de Groq para texto y links | `qwen/qwen3.8-27b` |
+| `GROQ_VISION_MODEL` | Modelo de Groq para carteles (debe aceptar imágenes) | `qwen/qwen3.8-27b` |
+| `HEALTHCHECK_URL` | URL de ping de un monitor externo (p. ej. healthchecks.io) | — |
+| `ADMIN_NOTIFY` | Avisos al chat "Mensajes a ti mismo" (`false` para desactivar) | `true` |
 | `TEST_PORT` | Puerto para servidor HTTP de pruebas | — |
 
 #### Obtener el ID del grupo de WhatsApp
@@ -74,6 +78,23 @@ node index.js
 ```
 
 La primera vez mostrará un **código QR** en la terminal. Escanéalo desde WhatsApp → Dispositivos vinculados → Vincular dispositivo. La sesión queda guardada en `.baileys_auth/`.
+
+---
+
+## Monitorización desde WhatsApp
+
+Escribe estos comandos en el grupo vigilado o en tu chat "Mensajes a ti mismo":
+
+| Comando | Qué hace |
+|---|---|
+| `!estado` (`!ping`) | Estado de WhatsApp, Groq y Calendar (comprobación en directo), último mensaje, errores |
+| `!log [N]` | Últimas N líneas del log (por defecto 20, máx. 80) |
+| `!errores [N]` | Últimos avisos y errores |
+| `!ayuda` | Lista de comandos |
+
+Además, el bot te escribe en "Mensajes a ti mismo" al arrancar, al reconectar tras más de 2 minutos caído, cuando falla el procesamiento de un mensaje (como mucho un aviso igual cada 30 minutos) y cuando alguno de los modelos de Groq deja de estar disponible (lo comprueba cada hora).
+
+**Si el bot está caído no puede responder por WhatsApp.** Para ese caso, configura `HEALTHCHECK_URL` con un check gratuito de [healthchecks.io](https://healthchecks.io) (periodo de 5 min y margen de 10 min). El bot hace ping cada 5 minutos solo si WhatsApp está conectado, y envía `/fail` si Groq falla. Si los pings dejan de llegar, healthchecks.io te avisa por email o Telegram.
 
 ---
 
@@ -92,6 +113,8 @@ Invoke-RestMethod -Uri http://localhost:3099/test -Method POST `
   -ContentType 'application/json' `
   -Body '{"text":"Concierto de Vetusta Morla el 5 de abril en WiZink Center"}'
 ```
+
+También hay `GET /status` (estado en JSON) y `GET /pending` (confirmaciones pendientes). Los comandos funcionan igual: `{"text":"!estado"}`.
 
 ---
 
