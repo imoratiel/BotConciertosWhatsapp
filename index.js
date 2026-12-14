@@ -40,6 +40,10 @@ const TIMEZONE    = process.env.TIMEZONE            || 'Europe/Madrid';
 const GROUP_ID    = process.env.WHATSAPP_GROUP_ID   || '';
 const CALENDAR_ID = process.env.GOOGLE_CALENDAR_ID  || 'primary';
 const GROQ_API_KEY = process.env.GROQ_API_KEY       || '';
+// Tope de tokens de salida por llamada. La respuesta es un JSON corto (~80 tokens).
+// El tier gratuito de Groq limita a 1000 tokens de salida POR MINUTO (OTPM) y rechaza
+// con 429 cualquier petición con max_tokens mayor; 300 deja margen para ~3 llamadas/min.
+const GROQ_MAX_TOKENS = 300;
 // URL de ping para un monitor externo (p. ej. healthchecks.io). Opcional.
 const HEALTHCHECK_URL   = process.env.HEALTHCHECK_URL   || '';
 
@@ -510,7 +514,7 @@ async function parseImageWithGroq(media, captionText = '') {
 
   const response = await groq.chat.completions.create({
     model: cfg('modelo_vision'),
-    max_tokens: 1024,
+    max_tokens: GROQ_MAX_TOKENS,
     messages: [{
       role: 'user',
       content: [
@@ -553,7 +557,7 @@ async function parseTextWithGroq(text) {
 
   const response = await groq.chat.completions.create({
     model: cfg('modelo_texto'),
-    max_tokens: 1024,
+    max_tokens: GROQ_MAX_TOKENS,
     messages: [{ role: 'user', content: prompt }],
   });
 
