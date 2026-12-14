@@ -12,8 +12,23 @@ Bot de Node.js que escucha un grupo de WhatsApp y agenda automáticamente concie
    - **Texto** → análisis directo (Qwen 3.8, configurable con `GROQ_TEXT_MODEL`)
 4. La IA extrae: artista, recinto, ciudad, fecha y hora en formato JSON
 5. Comprueba duplicados en Google Calendar (por artista + día)
-6. Si no existe, crea el evento y responde en el chat con confirmación
-7. Aplica un delay aleatorio de 5-12 s antes de responder para simular comportamiento humano
+6. Si no existe, **pide confirmación** en el chat mostrando artista, fecha, hora y recinto (ver [Confirmación de eventos](#confirmación-de-eventos))
+7. Al confirmar, crea el evento en Google Calendar y responde con el enlace
+8. Aplica un delay aleatorio de 5-12 s antes de responder para simular comportamiento humano
+
+Los mensajes enviados por la propia cuenta del bot no se analizan como conciertos (solo se aceptan sus comandos `!`).
+
+### Confirmación de eventos
+
+El bot no agenda nada sin confirmación. Tras detectar un concierto, responde con los datos extraídos y espera una respuesta en el mismo chat:
+
+| Respuesta | Resultado |
+|---|---|
+| `sí`, `si`, `s`, `yes`, `y` | Vuelve a comprobar duplicados y crea el evento |
+| `no`, `n`, `cancelar`, `cancel` | Descarta el evento |
+| Cualquier otro texto | Se trata como corrección: la IA lo reanaliza y muestra los datos actualizados para confirmar de nuevo |
+
+La confirmación pendiente caduca a los **5 minutos**; pasado ese tiempo, el siguiente mensaje se procesa como uno nuevo. Solo hay una confirmación pendiente por chat (se guarda en memoria y se pierde si el bot se reinicia).
 
 ### Reglas de extracción
 
