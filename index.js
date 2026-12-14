@@ -740,6 +740,12 @@ process.on('unhandledRejection', (reason) => recordError('Promesa no gestionada'
 // ─── Procesamiento de mensajes ────────────────────────────────────────────────
 
 /** Marca un mensaje como procesado. Devuelve false si ya lo estaba. */
+const botSentIds = new Set(); // IDs de mensajes enviados por el propio bot
+function rememberBotMessage(id) {
+  botSentIds.add(id);
+  if (botSentIds.size > 500) botSentIds.delete(botSentIds.values().next().value);
+}
+
 function markProcessed(msgId) {
   if (!msgId) return true;
   if (processedIds[msgId]) {
@@ -765,6 +771,9 @@ async function handleMessage(sock, msg, { testMode = false } = {}) {
     const isSelfChat = selfJids.has(chatId);
     if (!isGroup && !isSelfChat) return;
 
+    // ── Ignorar las respuestas que envía el propio bot ───────────────────────
+    if (botSentIds.has(key.id)) return;
+
     // ── Extraer body y tipo ───────────────────────────────────────────────────
     const isImage = !!waMessage.imageMessage;
     const body = (
@@ -781,11 +790,8 @@ async function handleMessage(sock, msg, { testMode = false } = {}) {
       return;
     }
 
-    // En el chat contigo mismo solo se atienden comandos
-    if (!isGroup) return;
-
-    // ── Ignorar mensajes propios del bot ─────────────────────────────────────
-    if (fromMe) return;
+    // En "Mensajes a ti mismo" también se procesan carteles/textos (útil para probar).
+    // Los mensajes tuyos (fromMe) se procesan: las respuestas del bot ya se filtraron arriba.
 
     // ── Deduplicación ─────────────────────────────────────────────────────────
     if (!markProcessed(key.id)) return;
@@ -883,6 +889,15 @@ async function startBot() {
     // Necesario para retransmisión de mensajes offline
     getMessage: async () => ({ conversation: '' }),
   });
+
+  // Registrar los IDs de lo que envía el bot, para no procesar sus propias respuestas
+  // (el bot usa tu número, así que tus mensajes también llegan como fromMe).
+  const rawSendMessage = sock.sendMessage.bind(sock);
+  sock.sendMessage = async (...args) => {
+    const sent = await rawSendMessage(...args);
+    if (sent?.key?.id) rememberBotMessage(sent.key.id);
+    return sent;
+  };
 
   sock.ev.on('creds.update', saveCreds);
 

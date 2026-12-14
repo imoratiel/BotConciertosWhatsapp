@@ -16,7 +16,7 @@ Bot de Node.js que escucha un grupo de WhatsApp y agenda automáticamente concie
 7. Al confirmar, crea el evento en Google Calendar y responde con el enlace
 8. Aplica un delay aleatorio de 5-12 s antes de responder para simular comportamiento humano
 
-Los mensajes enviados por la propia cuenta del bot no se analizan como conciertos (solo se aceptan sus comandos `!`).
+El bot usa tu número, así que también analiza lo que envías tú (en el grupo o en "Mensajes a ti mismo", útil para probar). Solo ignora las respuestas que genera él mismo.
 
 ### Confirmación de eventos
 
