@@ -22,5 +22,6 @@ mkdir -p "$DATA_DIR/.baileys_auth"
 [ ! -L /app/token.json ]    && ln -sf "$DATA_DIR/token.json" /app/token.json
 [ ! -L /app/processed_messages.json ] && ln -sf "$DATA_DIR/processed_messages.json" /app/processed_messages.json
 [ ! -L /app/bot.log ]       && ln -sf "$DATA_DIR/bot.log" /app/bot.log
+[ ! -L /app/runtime_config.json ] && ln -sf "$DATA_DIR/runtime_config.json" /app/runtime_config.json
 
 exec node index.js

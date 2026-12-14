@@ -10,8 +10,9 @@ token.json
 .wwebjs_cache/
 .baileys_auth/
 
-# Logs
+# Logs y estado en ejecución
 bot.log
+runtime_config.json
 
 # IDE
 .claude/

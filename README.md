@@ -20,7 +20,7 @@ El bot usa tu número, así que también analiza lo que envías tú (en el grupo
 
 ### Confirmación de eventos
 
-El bot no agenda nada sin confirmación. Tras detectar un concierto, responde con los datos extraídos y espera una respuesta en el mismo chat:
+Por defecto el bot no agenda nada sin confirmación (se puede desactivar con `!config confirmar off`). Tras detectar un concierto, responde con los datos extraídos y espera una respuesta en el mismo chat:
 
 | Respuesta | Resultado |
 |---|---|
@@ -28,16 +28,19 @@ El bot no agenda nada sin confirmación. Tras detectar un concierto, responde co
 | `no`, `n`, `cancelar`, `cancel` | Descarta el evento |
 | Cualquier otro texto | Se trata como corrección: la IA lo reanaliza y muestra los datos actualizados para confirmar de nuevo |
 
-La confirmación pendiente caduca a los **5 minutos**; pasado ese tiempo, el siguiente mensaje se procesa como uno nuevo. Solo hay una confirmación pendiente por chat (se guarda en memoria y se pierde si el bot se reinicia).
+La confirmación pendiente caduca a los **5 minutos** (`!config caducidad`); pasado ese tiempo, el siguiente mensaje se procesa como uno nuevo. Solo hay una confirmación pendiente por chat (se guarda en memoria y se pierde si el bot se reinicia).
 
 ### Reglas de extracción
 
-- Si el cartel es de gira con varias ciudades, se extrae **solo la fecha de León**
-- Si no aparece ninguna ciudad, se asume que el evento es en **León**
-- Si no hay hora, se usa **21:00** por defecto
+Los valores en negrita se pueden cambiar por WhatsApp con `!config` (ver [Configuración desde WhatsApp](#configuración-desde-whatsapp)).
+
+- Si el cartel es de gira con varias ciudades, se extrae **solo la fecha de León** (`ciudad`)
+- Si no aparece ninguna ciudad, se asume que el evento es en **León** (`ciudad`)
+- Si no hay hora, se usa **21:00** por defecto (`hora`)
 - Las horas sin AM/PM se interpretan siempre como noche (ej: "10" → 22:00)
-- Los eventos creados llevan el prefijo **`[IA]`** en el título
-- Duración por defecto: **2 horas**
+- Los eventos creados llevan el prefijo `[IA]` en el título
+- Duración por defecto: **2 horas** (`duracion`)
+- Las horas se interpretan en `TIMEZONE`, aunque el servidor esté en UTC
 
 ---
 
@@ -67,6 +70,8 @@ La confirmación pendiente caduca a los **5 minutos**; pasado ese tiempo, el sig
 cp .env.example .env
 ```
 
+Las variables de `GROQ_TEXT_MODEL` a `REQUIRE_CONFIRMATION` también se pueden cambiar en caliente con `!config`; lo puesto por WhatsApp tiene prioridad sobre el `.env`.
+
 | Variable | Descripción | Default |
 |---|---|---|
 | `WHATSAPP_GROUP_ID` | ID del grupo WhatsApp (`XXXXXXXX@g.us`) | requerido |
@@ -79,6 +84,11 @@ cp .env.example .env
 | `GROQ_VISION_MODEL` | Modelo de Groq para carteles (debe aceptar imágenes) | `qwen/qwen3.8-27b` |
 | `HEALTHCHECK_URL` | URL de ping de un monitor externo (p. ej. healthchecks.io) | — |
 | `ADMIN_NOTIFY` | Avisos al chat "Mensajes a ti mismo" (`false` para desactivar) | `true` |
+| `DEFAULT_CITY` | Ciudad por defecto y de las giras | `León` |
+| `DEFAULT_TIME` | Hora por defecto | `21:00` |
+| `DEFAULT_DURATION_HOURS` | Duración del evento sin hora de fin | `2` |
+| `CONFIRMATION_TTL_MIN` | Minutos que espera una confirmación | `5` |
+| `REQUIRE_CONFIRMATION` | Pedir confirmación antes de agendar | `true` |
 | `TEST_PORT` | Puerto para servidor HTTP de pruebas | — |
 
 #### Obtener el ID del grupo de WhatsApp
@@ -105,9 +115,36 @@ Escribe estos comandos en tu chat "Mensajes a ti mismo" (en el grupo se ignoran,
 | `!estado` (`!ping`) | Estado de WhatsApp, Groq y Calendar (comprobación en directo), último mensaje, errores |
 | `!log [N]` | Últimas N líneas del log (por defecto 20, máx. 80) |
 | `!errores [N]` | Últimos avisos y errores |
+| `!config` | Ver y cambiar parámetros (ver abajo) |
 | `!ayuda` | Lista de comandos |
 
 Además, el bot te escribe en "Mensajes a ti mismo" al arrancar, al reconectar tras más de 2 minutos caído, cuando falla el procesamiento de un mensaje (como mucho un aviso igual cada 30 minutos) y cuando alguno de los modelos de Groq deja de estar disponible (lo comprueba cada hora).
+
+### Configuración desde WhatsApp
+
+Sin tocar el `.env` ni redesplegar, desde "Mensajes a ti mismo":
+
+| Comando | Ejemplo |
+|---|---|
+| `!config` | Lista todos los parámetros con su valor (✏️ = cambiado por WhatsApp) |
+| `!config <parámetro> <valor>` | `!config hora 21:30` · `!config ciudad Valladolid` · `!config confirmar off` |
+| `!config <parámetro>` | Muestra un parámetro y de dónde sale su valor |
+| `!config reset <parámetro>` | Vuelve al valor del `.env` (o al por defecto) |
+
+| Parámetro | Valores | Por defecto | Equivale a |
+|---|---|---|---|
+| `ciudad` | texto | León | `DEFAULT_CITY` |
+| `hora` | `HH:MM`; `9` o `9:30` se entienden de noche (21:00, 21:30) | 21:00 | `DEFAULT_TIME` |
+| `duracion` | horas, de 0,5 a 12 | 2 | `DEFAULT_DURATION_HOURS` |
+| `modelo_texto` | ID de modelo de Groq (se comprueba que existe) | `qwen/qwen3.8-27b` | `GROQ_TEXT_MODEL` |
+| `modelo_vision` | ID de modelo de Groq con visión (se comprueba que existe) | `qwen/qwen3.8-27b` | `GROQ_VISION_MODEL` |
+| `avisos` | `on` / `off` | on | `ADMIN_NOTIFY` |
+| `caducidad` | minutos, de 1 a 120 | 5 | `CONFIRMATION_TTL_MIN` |
+| `confirmar` | `on` / `off` (off = agenda directamente) | on | `REQUIRE_CONFIRMATION` |
+
+Los cambios se guardan en `runtime_config.json` (en Docker, en el volumen `/data`), así que se mantienen al reiniciar y al redesplegar. El ID del grupo, el calendario y las claves **no** se pueden cambiar por WhatsApp.
+
+> `modelo_vision` solo comprueba que el modelo existe, no que acepte imágenes. Tras cambiarlo, prueba con un cartel.
 
 **Si el bot está caído no puede responder por WhatsApp.** Para ese caso, configura `HEALTHCHECK_URL` con un check gratuito de [healthchecks.io](https://healthchecks.io) (periodo de 5 min y margen de 10 min). El bot hace ping cada 5 minutos solo si WhatsApp está conectado, y envía `/fail` si Groq falla. Si los pings dejan de llegar, healthchecks.io te avisa por email o Telegram.
 

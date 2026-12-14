@@ -35,6 +35,11 @@ Bot de Node.js que escucha un grupo de WhatsApp y agenda automáticamente concie
 | `GROQ_VISION_MODEL` | Modelo Groq para imágenes | `qwen/qwen3.8-27b` |
 | `HEALTHCHECK_URL` | URL de ping para monitor externo (healthchecks.io) | — |
 | `ADMIN_NOTIFY` | Avisos al chat "Mensajes a ti mismo" | `true` |
+| `DEFAULT_CITY` | Ciudad por defecto / de las giras | `León` |
+| `DEFAULT_TIME` | Hora por defecto | `21:00` |
+| `DEFAULT_DURATION_HOURS` | Duración sin hora de fin | `2` |
+| `CONFIRMATION_TTL_MIN` | Minutos que espera una confirmación | `5` |
+| `REQUIRE_CONFIRMATION` | Pedir confirmación antes de agendar | `true` |
 | `TEST_PORT` | Puerto para servidor HTTP de pruebas (opcional) | — |
 
 
@@ -65,9 +70,13 @@ Invoke-RestMethod -Uri http://localhost:3099/test -Method POST `
 
 ## Comandos de WhatsApp
 
-`!estado`, `!log [N]`, `!errores [N]`, `!ayuda` — solo en "Mensajes a ti mismo" (en el grupo se ignoran, porque el log expone los nombres de otros grupos). El servidor de pruebas (`TEST_PORT`) también los acepta.
+`!estado`, `!log [N]`, `!errores [N]`, `!config`, `!ayuda` — solo en "Mensajes a ti mismo" (en el grupo se ignoran, porque el log expone los nombres de otros grupos). El servidor de pruebas (`TEST_PORT`) también los acepta.
+
+`!config [param] [valor]` / `!config reset <param>` cambia en caliente los parámetros de `CONFIG_DEFS` (ciudad, hora, duracion, modelo_texto, modelo_vision, avisos, caducidad, confirmar). Se leen siempre con `cfg(key)`; prioridad: `runtime_config.json` (WhatsApp) > `.env` > defecto. En Docker, `entrypoint.sh` enlaza `runtime_config.json` al volumen `/data`.
 
 ## Reglas de extracción de eventos (prompt)
+
+Los valores por defecto de abajo son configurables con `!config`. Las horas se convierten con `zonedDate()` en `TIMEZONE` (el contenedor está en UTC; no usar `setHours`).
 
 - Ciudad por defecto si no se menciona: **León**
 - Hora por defecto si no se indica: **21:00**

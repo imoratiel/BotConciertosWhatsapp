@@ -40,13 +40,143 @@ const TIMEZONE    = process.env.TIMEZONE            || 'Europe/Madrid';
 const GROUP_ID    = process.env.WHATSAPP_GROUP_ID   || '';
 const CALENDAR_ID = process.env.GOOGLE_CALENDAR_ID  || 'primary';
 const GROQ_API_KEY = process.env.GROQ_API_KEY       || '';
-// Modelos de Groq configurables: si Groq retira uno, basta con cambiar el .env
-const GROQ_TEXT_MODEL   = process.env.GROQ_TEXT_MODEL   || 'qwen/qwen3.8-27b';
-const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b';
 // URL de ping para un monitor externo (p. ej. healthchecks.io). Opcional.
 const HEALTHCHECK_URL   = process.env.HEALTHCHECK_URL   || '';
-// Avisos al chat "Mensajes a ti mismo" (arranque, errores, Groq caído). Por defecto activo.
-const ADMIN_NOTIFY      = process.env.ADMIN_NOTIFY !== 'false';
+
+// ─── Configuración modificable por WhatsApp (!config) ────────────────────────
+// Prioridad: valor puesto con !config  >  .env  >  valor por defecto.
+// Lo cambiado por WhatsApp se guarda en runtime_config.json (en el volumen /data).
+
+const CONFIG_FILE = path.join(__dirname, 'runtime_config.json');
+
+function parseBool(v) {
+  const s = String(v).trim().toLowerCase();
+  if (['on', 'si', 'sí', 'true', '1', 'yes', 'activo', 'activar'].includes(s))      return true;
+  if (['off', 'no', 'false', '0', 'inactivo', 'desactivar'].includes(s))            return false;
+  throw new Error('usa *on* u *off*');
+}
+
+function parseNumber(min, max, unit) {
+  return (v) => {
+    const n = Number(String(v).trim().replace(',', '.'));
+    if (!Number.isFinite(n) || n < min || n > max) throw new Error(`debe ser un número entre ${min} y ${max} ${unit}`);
+    return n;
+  };
+}
+
+const CONFIG_DEFS = {
+  ciudad: {
+    env: 'DEFAULT_CITY', def: 'León', desc: 'Ciudad por defecto (y ciudad que se extrae en giras)',
+    parse: (v) => { const s = String(v).trim(); if (!s || s.length > 50) throw new Error('escribe un nombre de ciudad'); return s; },
+  },
+  hora: {
+    env: 'DEFAULT_TIME', def: '21:00', desc: 'Hora por defecto si el anuncio no la indica',
+    parse: (v) => {
+      const m = String(v).trim().match(/^(\d{1,2})(?::(\d{2}))?$/);
+      if (!m || +m[1] > 23 || +(m[2] || 0) > 59) throw new Error('formato HH:MM, p. ej. 21:00');
+      // Igual que en los carteles: "9" o "9:30" = de noche (los conciertos no son de mañana)
+      let h = +m[1];
+      if (h >= 1 && h <= 11) h += 12;
+      return `${String(h).padStart(2, '0')}:${m[2] || '00'}`;
+    },
+  },
+  duracion: {
+    env: 'DEFAULT_DURATION_HOURS', def: 2, unit: 'h', desc: 'Duración del evento si no se indica la hora de fin',
+    parse: parseNumber(0.5, 12, 'horas'),
+  },
+  modelo_texto: {
+    env: 'GROQ_TEXT_MODEL', def: 'qwen/qwen3.8-27b', desc: 'Modelo de Groq para texto y links',
+    parse: (v) => String(v).trim(), validate: validateGroqModel,
+  },
+  modelo_vision: {
+    env: 'GROQ_VISION_MODEL', def: 'qwen/qwen3.8-27b', desc: 'Modelo de Groq para carteles (debe aceptar imágenes)',
+    parse: (v) => String(v).trim(), validate: validateGroqModel,
+  },
+  avisos: {
+    env: 'ADMIN_NOTIFY', def: true, desc: 'Avisos en "Mensajes a ti mismo" (arranque, errores, Groq caído)',
+    parse: parseBool,
+  },
+  caducidad: {
+    env: 'CONFIRMATION_TTL_MIN', def: 5, unit: 'min', desc: 'Minutos que espera una confirmación',
+    parse: parseNumber(1, 120, 'minutos'),
+  },
+  confirmar: {
+    env: 'REQUIRE_CONFIRMATION', def: true, desc: 'Pedir confirmación antes de agendar (off = agenda directamente)',
+    parse: parseBool,
+  },
+};
+
+// Valores base (.env o por defecto), calculados una vez al arrancar
+const configBase = {};
+for (const [key, d] of Object.entries(CONFIG_DEFS)) {
+  const raw = process.env[d.env];
+  configBase[key] = { value: d.def, source: 'por defecto' };
+  if (raw !== undefined && raw !== '') {
+    try { configBase[key] = { value: d.parse(raw), source: '.env' }; }
+    catch (e) { console.warn(`[config] ⚠️  ${d.env}="${raw}" no es válido (${e.message}); uso ${d.def}`); }
+  }
+}
+
+function loadRuntimeConfig() {
+  try {
+    if (!fs.existsSync(CONFIG_FILE)) return {};
+    const data = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    // Ignorar claves desconocidas o valores que ya no validan
+    const out = {};
+    for (const [k, v] of Object.entries(data)) {
+      if (!CONFIG_DEFS[k]) continue;
+      try { out[k] = CONFIG_DEFS[k].parse(v); }
+      catch { console.warn(`[config] ⚠️  Ignoro ${k}=${JSON.stringify(v)} de runtime_config.json`); }
+    }
+    return out;
+  } catch (e) {
+    console.warn('[config] ⚠️  No se pudo leer runtime_config.json:', e.message);
+    return {};
+  }
+}
+
+let runtimeConfig = loadRuntimeConfig();
+
+function saveRuntimeConfig() {
+  // writeFileSync (no rename) para respetar el symlink al volumen /data
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(runtimeConfig, null, 2));
+}
+
+/** Valor efectivo de un parámetro configurable. */
+function cfg(key) {
+  return key in runtimeConfig ? runtimeConfig[key] : configBase[key].value;
+}
+
+function cfgSource(key) {
+  return key in runtimeConfig ? 'WhatsApp' : configBase[key].source;
+}
+
+function formatCfgValue(key, value = cfg(key)) {
+  const d = CONFIG_DEFS[key];
+  if (typeof value === 'boolean') return value ? 'on' : 'off';
+  return d.unit ? `${value} ${d.unit}` : String(value);
+}
+
+/** Cambia un parámetro. Lanza Error con un mensaje legible si el valor no es válido. */
+async function setConfig(key, rawValue) {
+  const d = CONFIG_DEFS[key];
+  const value = d.parse(rawValue);
+  if (d.validate) await d.validate(value);
+  runtimeConfig[key] = value;
+  saveRuntimeConfig();
+  console.log(`[config] ⚙️  ${key} = ${formatCfgValue(key)} (por WhatsApp)`);
+  return value;
+}
+
+function resetConfig(key) {
+  delete runtimeConfig[key];
+  saveRuntimeConfig();
+  console.log(`[config] ⚙️  ${key} restablecido a ${formatCfgValue(key)} (${configBase[key].source})`);
+}
+
+if (Object.keys(runtimeConfig).length) {
+  console.log(`[config] ⚙️  Valores cambiados por WhatsApp: ${Object.keys(runtimeConfig).map(k => `${k}=${formatCfgValue(k)}`).join(', ')}`);
+}
 
 // ─── Logging: consola + archivo + buffer en memoria (para !log) ──────────────
 const LOG_FILE        = path.join(__dirname, 'bot.log');
@@ -128,7 +258,7 @@ console.log(`[dedup] 📋 IDs procesados en caché: ${Object.keys(processedIds).
 
 // ─── Confirmaciones pendientes ────────────────────────────────────────────────
 
-const CONFIRMATION_TTL_MS = 5 * 60 * 1000; // 5 minutos
+const confirmationTtlMs = () => cfg('caducidad') * 60 * 1000; // configurable con !config caducidad
 const pendingConfirmations = new Map(); // chatId → { eventData, expiresAt }
 
 // ─── Utilidades ───────────────────────────────────────────────────────────────
@@ -163,6 +293,32 @@ function toLocalISOString(date, tz = TIMEZONE) {
   return `${local}${sign}${hh}:${mm}`;
 }
 
+/** Desfase (en minutos) de la zona horaria `tz` respecto a UTC en el instante `date`. */
+function tzOffsetMinutes(date, tz = TIMEZONE) {
+  const utcDate = new Date(date.toLocaleString('en-US', { timeZone: 'UTC' }));
+  const tzDate  = new Date(date.toLocaleString('en-US', { timeZone: tz }));
+  return (tzDate - utcDate) / 60000;
+}
+
+/** Instante correspondiente a "dateStr HH:MM" en la zona `tz`, sea cual sea la zona del servidor. */
+function zonedDate(dateStr, timeStr, tz = TIMEZONE) {
+  const [y, mo, d] = dateStr.split('-').map(Number);
+  const [h, mi]    = timeStr.split(':').map(Number);
+  const guess  = new Date(Date.UTC(y, mo - 1, d, h, mi));
+  const result = new Date(guess.getTime() - tzOffsetMinutes(guess, tz) * 60000);
+  // Corrección por si el cambio de hora cae entre la estimación y el resultado
+  const offset2 = tzOffsetMinutes(result, tz);
+  return new Date(guess.getTime() - offset2 * 60000);
+}
+
+/** Fecha de hoy + `days` en formato YYYY-MM-DD, en la zona configurada. */
+function localDateStr(days = 0, tz = TIMEZONE) {
+  const d = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+}
+
+const isSet = (v) => v && v !== 'null';
+
 // ─── Groq — utilidades compartidas ───────────────────────────────────────────
 
 function concertPrompt(todayStr, extra = '') {
@@ -184,31 +340,31 @@ function concertPrompt(todayStr, extra = '') {
     `Reglas:\n` +
     `- Varios artistas → únelos con " + "\n` +
     `- Fechas relativas → calcúlalas desde hoy\n` +
-    `- Sin hora de inicio → usa "21:00"\n` +
+    `- Sin hora de inicio → usa "${cfg('hora')}"\n` +
     `- Las horas SIN indicador AM/PM son SIEMPRE de noche: "10" = "22:00", "9" = "21:00", "11" = "23:00", "8" = "20:00". Los conciertos nunca son de mañana.\n` +
-    `- Si el cartel no menciona ninguna ciudad, asume que el evento es en León.\n` +
-    `- Si el cartel es de gira con varias ciudades y fechas, extrae ÚNICAMENTE la fecha y recinto de León. Si no hay ninguna fecha para León, responde null.`
+    `- Si el cartel no menciona ninguna ciudad, asume que el evento es en ${cfg('ciudad')}.\n` +
+    `- Si el cartel es de gira con varias ciudades y fechas, extrae ÚNICAMENTE la fecha y recinto de ${cfg('ciudad')}. Si no hay ninguna fecha para ${cfg('ciudad')}, responde null.`
   );
 }
 
+const HHMM = /^\d{1,2}:\d{2}$/;
+
 function buildEventFromJson(parsed, description) {
-  const tomorrow = () => { const d = new Date(); d.setDate(d.getDate() + 1); return d.toISOString().slice(0, 10); };
-  const dateStr  = (parsed.date  && parsed.date  !== 'null') ? parsed.date  : tomorrow();
-  const timeStr  = (parsed.time  && parsed.time  !== 'null') ? parsed.time  : '21:00';
-  const [sh, sm] = timeStr.split(':').map(Number);
+  const dateStr = (isSet(parsed.date) && /^\d{4}-\d{2}-\d{2}$/.test(parsed.date)) ? parsed.date : localDateStr(1);
+  const timeStr = (isSet(parsed.time) && HHMM.test(parsed.time)) ? parsed.time : cfg('hora');
 
-  const startDate = new Date(`${dateStr}T00:00:00`);
-  startDate.setHours(sh, sm, 0, 0);
+  // Las horas se interpretan en TIMEZONE, no en la zona del servidor (el contenedor suele estar en UTC)
+  const startDate = zonedDate(dateStr, timeStr);
 
-  const endDate = new Date(startDate);
-  if (parsed.endTime && parsed.endTime !== 'null') {
-    const [eh, em] = parsed.endTime.split(':').map(Number);
-    endDate.setHours(eh, em, 0, 0);
+  let endDate;
+  if (isSet(parsed.endTime) && HHMM.test(parsed.endTime)) {
+    endDate = zonedDate(dateStr, parsed.endTime);
+    if (endDate <= startDate) endDate = new Date(endDate.getTime() + 24 * 60 * 60 * 1000); // acaba pasada la medianoche
   } else {
-    endDate.setHours(endDate.getHours() + 2);
+    endDate = new Date(startDate.getTime() + cfg('duracion') * 60 * 60 * 1000);
   }
 
-  const venue = [parsed.venue, parsed.city].filter(v => v && v !== 'null').join(', ');
+  const venue = [parsed.venue, parsed.city].filter(isSet).join(', ');
 
   return {
     artist:        parsed.artist || null,
@@ -239,34 +395,39 @@ function formatEventForConfirmation(eventData) {
   return lines.join('\n');
 }
 
+/** Crea el evento (si no está ya) y lo anuncia en el chat. */
+async function createAndAnnounce(sock, chatId, eventData, quotedMsg, { minDelay = 1, maxDelay = 3 } = {}) {
+  const existing = await isDuplicateEvent(eventData.summary, eventData.startDateTime, eventData.artist);
+  if (existing) {
+    const dupMsg =
+      `ℹ️ Este evento ya está en el calendario:\n` +
+      `*${existing.summary}*\n` +
+      `📅 ${eventData.startDateTime.slice(0, 10)}\n` +
+      `🔗 ${existing.htmlLink}`;
+    await humanDelay(minDelay, maxDelay);
+    await sock.sendMessage(chatId, { text: dupMsg }, { quoted: quotedMsg }).catch(() => {});
+    return;
+  }
+
+  const eventLink = await createCalendarEvent(eventData);
+  const successMsg =
+    `✅ *Evento agendado:* ${eventData.summary}\n` +
+    `📅 *Inicio:* ${eventData.startDateTime}\n` +
+    `🔚 *Fin:*   ${eventData.endDateTime}\n` +
+    `🔗 ${eventLink}`;
+  botState.eventsCreated++;
+  console.log('[bot] ✅ Agendado:', eventData.summary);
+  await humanDelay(minDelay, maxDelay);
+  await sock.sendMessage(chatId, { text: successMsg }, { quoted: quotedMsg }).catch(() => {});
+}
+
 async function handleConfirmationReply(sock, chatId, replyText, pending, quotedMsg) {
   const normalized = replyText.toLowerCase().trim();
 
   if (['sí', 'si', 'yes', 's', 'y'].includes(normalized)) {
     pendingConfirmations.delete(chatId);
-
-    const existing = await isDuplicateEvent(pending.eventData.summary, pending.eventData.startDateTime, pending.eventData.artist);
-    if (existing) {
-      const dupMsg =
-        `ℹ️ Este evento ya está en el calendario:\n` +
-        `*${existing.summary}*\n` +
-        `📅 ${pending.eventData.startDateTime.slice(0, 10)}\n` +
-        `🔗 ${existing.htmlLink}`;
-      await humanDelay(1, 3);
-      await sock.sendMessage(chatId, { text: dupMsg }, { quoted: quotedMsg }).catch(() => {});
-      return;
-    }
-
-    const eventLink = await createCalendarEvent(pending.eventData);
-    const successMsg =
-      `✅ *Evento agendado:* ${pending.eventData.summary}\n` +
-      `📅 *Inicio:* ${pending.eventData.startDateTime}\n` +
-      `🔚 *Fin:*   ${pending.eventData.endDateTime}\n` +
-      `🔗 ${eventLink}`;
-    botState.eventsCreated++;
-    console.log('[bot] ✅ Confirmado y agendado:', pending.eventData.summary);
-    await humanDelay(1, 3);
-    await sock.sendMessage(chatId, { text: successMsg }, { quoted: quotedMsg }).catch(() => {});
+    console.log('[bot] 👍 Confirmado por el usuario.');
+    await createAndAnnounce(sock, chatId, pending.eventData, quotedMsg);
 
   } else if (['no', 'n', 'cancelar', 'cancel'].includes(normalized)) {
     pendingConfirmations.delete(chatId);
@@ -279,7 +440,7 @@ async function handleConfirmationReply(sock, chatId, replyText, pending, quotedM
     console.log('[bot] ✏️  Procesando corrección del usuario...');
     const correctedEvent = await parseTextWithGroq(replyText);
     if (correctedEvent) {
-      pendingConfirmations.set(chatId, { eventData: correctedEvent, expiresAt: Date.now() + CONFIRMATION_TTL_MS });
+      pendingConfirmations.set(chatId, { eventData: correctedEvent, expiresAt: Date.now() + confirmationTtlMs() });
       const confirmMsg = `✏️ He actualizado los datos:\n\n${formatEventForConfirmation(correctedEvent)}`;
       await humanDelay(1, 3);
       await sock.sendMessage(chatId, { text: confirmMsg }, { quoted: quotedMsg }).catch(() => {});
@@ -348,7 +509,7 @@ async function parseImageWithGroq(media, captionText = '') {
   const prompt = concertPrompt(todayStr, extra) + '\n\nAnaliza la imagen adjunta.';
 
   const response = await groq.chat.completions.create({
-    model: GROQ_VISION_MODEL,
+    model: cfg('modelo_vision'),
     max_tokens: 1024,
     messages: [{
       role: 'user',
@@ -391,7 +552,7 @@ async function parseTextWithGroq(text) {
   const prompt = concertPrompt(todayStr, extra);
 
   const response = await groq.chat.completions.create({
-    model: GROQ_TEXT_MODEL,
+    model: cfg('modelo_texto'),
     max_tokens: 1024,
     messages: [{ role: 'user', content: prompt }],
   });
@@ -466,10 +627,9 @@ async function createCalendarEvent(eventData) {
 
 async function isDuplicateEvent(summary, startDateTime, artist) {
   const calendar = getCalendar();
-  const start    = new Date(startDateTime);
-
-  const dayStart = new Date(start); dayStart.setHours(0,  0,  0,   0);
-  const dayEnd   = new Date(start); dayEnd.setHours(  23, 59, 59, 999);
+  // Día completo en TIMEZONE (startDateTime ya viene en hora local con su desfase)
+  const dayStart = zonedDate(startDateTime.slice(0, 10), '00:00');
+  const dayEnd   = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000 - 1);
 
   try {
     const res = await calendar.events.list({
@@ -532,9 +692,23 @@ function withTimeout(promise, ms, label) {
   ]).finally(() => clearTimeout(timer));
 }
 
+/** Valida un modelo antes de guardarlo con !config (no gasta tokens). Lanza Error si no sirve. */
+async function validateGroqModel(model) {
+  if (!groq) throw new Error('GROQ_API_KEY no configurada');
+  let m;
+  try {
+    m = await withTimeout(groq.models.retrieve(model), 10_000, 'Groq');
+  } catch (err) {
+    throw new Error(err.status === 404
+      ? `el modelo "${model}" no existe en Groq (lista: console.groq.com/docs/models)`
+      : `no se pudo comprobar en Groq: ${(err.message || String(err)).slice(0, 100)}`);
+  }
+  if (m.active === false) throw new Error(`el modelo "${model}" está inactivo en Groq`);
+}
+
 /** Comprueba que los modelos configurados existen y están activos en Groq (no gasta tokens). */
 async function checkGroqModels() {
-  const models  = [...new Set([GROQ_TEXT_MODEL, GROQ_VISION_MODEL])];
+  const models  = [...new Set([cfg('modelo_texto'), cfg('modelo_vision')])];
   const details = [];
   for (const model of models) {
     if (!groq) { details.push({ model, ok: false, info: 'GROQ_API_KEY no configurada' }); continue; }
@@ -571,7 +745,7 @@ const notifyThrottle = new Map(); // clave → timestamp del último aviso
 const NOTIFY_THROTTLE_MS = 30 * 60 * 1000;
 
 async function notifyAdmin(text, throttleKey = null) {
-  if (!ADMIN_NOTIFY || !currentSock || !notifyJid || botState.connection !== 'open') return;
+  if (!cfg('avisos') || !currentSock || !notifyJid || botState.connection !== 'open') return;
   if (throttleKey) {
     const last = notifyThrottle.get(throttleKey);
     if (last && Date.now() - last < NOTIFY_THROTTLE_MS) return;
@@ -610,7 +784,7 @@ async function buildStatusMessage({ testMode = false } = {}) {
   ];
 
   for (const d of groqRes.details) {
-    const role = [d.model === GROQ_TEXT_MODEL && 'texto', d.model === GROQ_VISION_MODEL && 'visión'].filter(Boolean).join('+');
+    const role = [d.model === cfg('modelo_texto') && 'texto', d.model === cfg('modelo_vision') && 'visión'].filter(Boolean).join('+');
     lines.push(`🧠 Groq ${role}: ${d.ok ? '✅' : '❌'} ${d.model}${d.ok ? '' : ` — ${d.info}`}`);
   }
   lines.push(`📅 Calendar: ${calRes.ok ? '✅' : '❌'} ${calRes.info}`);
@@ -625,6 +799,7 @@ async function buildStatusMessage({ testMode = false } = {}) {
     lines.push(`✅ Sin errores desde el arranque`);
   }
   lines.push(`🩺 Healthcheck externo: ${HEALTHCHECK_URL ? 'configurado' : 'no configurado'}`);
+  lines.push(`⚙️ ${cfg('ciudad')} · ${cfg('hora')} · ${formatCfgValue('duracion')} · confirmar ${formatCfgValue('confirmar')} (más en *!config*)`);
   return lines.join('\n');
 }
 
@@ -642,22 +817,79 @@ const COMMANDS = {
   log:     'log',    logs:   'log',
   errores: 'errors', errors: 'errors',
   ayuda:   'help',   help:   'help',
+  config:  'config', configuracion: 'config', ajustes: 'config',
 };
 
-/** Devuelve { cmd, rawCmd, rawArg } si el texto es un comando conocido, o null. */
+const stripAccents = (s) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+/** Devuelve { cmd, rawCmd, rawArg, args } si el texto es un comando conocido, o null.
+ *  args = todo lo que va detrás del comando (puede tener espacios). */
 function parseCommand(body) {
   if (!body || !body.startsWith('!')) return null;
-  const [rawCmd, rawArg] = body.slice(1).trim().split(/\s+/);
-  const cmd = COMMANDS[(rawCmd || '').toLowerCase()];
-  return cmd ? { cmd, rawCmd, rawArg } : null;
+  const [rawCmd = '', ...rest] = body.slice(1).trim().split(/\s+/);
+  const cmd = COMMANDS[stripAccents(rawCmd.toLowerCase())];
+  return cmd ? { cmd, rawCmd, rawArg: rest[0], args: rest.join(' ') } : null;
+}
+
+/** "Duración", "modelo-visión"... → clave de CONFIG_DEFS, o null. */
+function configKey(name) {
+  const k = stripAccents(String(name || '').toLowerCase()).replace(/-/g, '_');
+  return CONFIG_DEFS[k] ? k : null;
+}
+
+function buildConfigList() {
+  const lines = [`⚙️ *Configuración del bot*`, ``];
+  for (const [key, d] of Object.entries(CONFIG_DEFS)) {
+    const src = cfgSource(key);
+    lines.push(`• *${key}*: ${formatCfgValue(key)}${src === 'WhatsApp' ? ' ✏️' : ''}`);
+    lines.push(`   _${d.desc}_`);
+  }
+  lines.push(``);
+  lines.push(`✏️ = cambiado por WhatsApp (se mantiene al reiniciar)`);
+  lines.push(``);
+  lines.push(`*!config <parámetro> <valor>* — cambiar`);
+  lines.push(`*!config reset <parámetro>* — volver al valor del .env`);
+  lines.push(`Ej.: _!config hora 21:30_ · _!config confirmar off_`);
+  return lines.join('\n');
+}
+
+async function handleConfigCommand(args) {
+  const parts = (args || '').trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return buildConfigList();
+
+  if (['reset', 'restablecer', 'borrar'].includes(stripAccents(parts[0].toLowerCase()))) {
+    const key = configKey(parts[1]);
+    if (!key) return `❓ Indica qué parámetro restablecer: ${Object.keys(CONFIG_DEFS).join(', ')}`;
+    if (!(key in runtimeConfig)) return `ℹ️ *${key}* ya usa el valor del .env: ${formatCfgValue(key)}`;
+    resetConfig(key);
+    if (key.startsWith('modelo_')) checkGroqModels().catch(() => {});
+    return `↩️ *${key}* restablecido: ${formatCfgValue(key)} (${configBase[key].source})`;
+  }
+
+  const key = configKey(parts[0]);
+  if (!key) return `❓ Parámetro desconocido: "${parts[0]}". Disponibles: ${Object.keys(CONFIG_DEFS).join(', ')}`;
+
+  const value = parts.slice(1).join(' ');
+  if (!value) {
+    return `⚙️ *${key}*: ${formatCfgValue(key)} (${cfgSource(key)})\n_${CONFIG_DEFS[key].desc}_\n\nPara cambiarlo: *!config ${key} <valor>*`;
+  }
+
+  const before = formatCfgValue(key);
+  try {
+    await setConfig(key, value);
+  } catch (err) {
+    return `❌ No he cambiado *${key}*: ${err.message}`;
+  }
+  if (key.startsWith('modelo_')) checkGroqModels().catch(() => {});
+  return `✅ *${key}*: ${before} → *${formatCfgValue(key)}*`;
 }
 
 async function handleCommand(sock, chatId, body, quotedMsg, { testMode = false } = {}) {
   const parsed = parseCommand(body);
   if (!parsed) return false;
-  const { cmd, rawCmd, rawArg } = parsed;
+  const { cmd, rawCmd, rawArg, args } = parsed;
 
-  console.log(`[cmd] 🛠️  Comando recibido: !${rawCmd}${rawArg ? ' ' + rawArg : ''}`);
+  console.log(`[cmd] 🛠️  Comando recibido: !${rawCmd}${args ? ' ' + args : ''}`);
   let reply;
 
   if (cmd === 'status') {
@@ -676,12 +908,16 @@ async function handleCommand(sock, chatId, body, quotedMsg, { testMode = false }
       ? `⚠️ *Últimos ${entries.length} avisos/errores*\n\`\`\`\n${formatLogLines(entries)}\n\`\`\``
       : `✅ No hay avisos ni errores en el log reciente (${logBuffer.length} líneas en memoria).`;
 
+  } else if (cmd === 'config') {
+    reply = await handleConfigCommand(args);
+
   } else {
     reply =
       `🛠️ *Comandos del bot*\n` +
       `*!estado* — estado de WhatsApp, Groq y Calendar (comprobación en directo)\n` +
       `*!log [N]* — últimas N líneas del log (por defecto 20, máx. 80)\n` +
       `*!errores [N]* — últimos avisos y errores\n` +
+      `*!config* — ver y cambiar parámetros (ciudad, hora, modelos...)\n` +
       `*!ayuda* — esta ayuda`;
   }
 
@@ -719,7 +955,7 @@ async function periodicGroqCheck() {
   if (!res.ok) {
     const bad = res.details.filter(d => !d.ok).map(d => `• ${d.model}: ${d.info}`).join('\n');
     console.error(`[groq] ❌ Problema con los modelos:\n${bad}`);
-    if (wasOk) notifyAdmin(`🧠❌ *Groq no funciona*\n${bad}\n\nCambia GROQ_TEXT_MODEL / GROQ_VISION_MODEL en el .env.`);
+    if (wasOk) notifyAdmin(`🧠❌ *Groq no funciona*\n${bad}\n\nCámbialo con *!config modelo_texto <modelo>* / *!config modelo_vision <modelo>*.`);
   } else if (!wasOk) {
     console.log('[groq] ✅ Modelos de nuevo operativos.');
     notifyAdmin('🧠✅ Groq vuelve a funcionar.');
@@ -873,8 +1109,14 @@ async function handleMessage(sock, msg, { testMode = false } = {}) {
       return;
     }
 
+    // ── Sin confirmación (!config confirmar off): agendar directamente ────────
+    if (!cfg('confirmar')) {
+      await createAndAnnounce(sock, chatId, eventData, msg, { minDelay: 5, maxDelay: 12 });
+      return;
+    }
+
     // ── Pedir confirmación al usuario ─────────────────────────────────────────
-    pendingConfirmations.set(chatId, { eventData, expiresAt: Date.now() + CONFIRMATION_TTL_MS });
+    pendingConfirmations.set(chatId, { eventData, expiresAt: Date.now() + confirmationTtlMs() });
     const confirmMsg = formatEventForConfirmation(eventData);
     console.log('[bot] ❓ Pidiendo confirmación para:', eventData.summary);
     await humanDelay();
@@ -940,14 +1182,14 @@ async function startBot() {
       console.log('\n[whatsapp] ✅ Bot conectado y listo.');
       console.log(`[whatsapp]    Grupo vigilado  : ${GROUP_ID || '(ninguno configurado)'}`);
       console.log(`[whatsapp]    Calendario      : ${calendarName || CALENDAR_ID}`);
-      console.log(`[whatsapp]    Groq            : texto=${GROQ_TEXT_MODEL} visión=${GROQ_VISION_MODEL}`);
-      console.log(`[whatsapp]    Avisos admin    : ${ADMIN_NOTIFY ? notifyJid : 'desactivados'}`);
+      console.log(`[whatsapp]    Groq            : texto=${cfg('modelo_texto')} visión=${cfg('modelo_vision')}`);
+      console.log(`[whatsapp]    Avisos admin    : ${cfg('avisos') ? notifyJid : 'desactivados'}`);
       console.log('[whatsapp]    Escuchando mensajes...\n');
 
       if (isFirstConnection) {
         const groqRes = await checkGroqModels();
         const groqLine = groqRes.ok
-          ? `🧠 Groq: ✅ ${[...new Set([GROQ_TEXT_MODEL, GROQ_VISION_MODEL])].join(', ')}`
+          ? `🧠 Groq: ✅ ${[...new Set([cfg('modelo_texto'), cfg('modelo_vision')])].join(', ')}`
           : `🧠 Groq: ❌ ${groqRes.details.filter(d => !d.ok).map(d => `${d.model} (${d.info})`).join(', ')}`;
         if (!groqRes.ok) console.error(`[groq] ❌ ${groqLine}`);
         notifyAdmin(`✅ *Bot de conciertos arrancado*\n${groqLine}\n📅 Calendar: ${calendarName}\n\nEscribe *!estado* aquí o en el grupo para comprobarlo.`);
