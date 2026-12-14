@@ -783,9 +783,14 @@ async function handleMessage(sock, msg, { testMode = false } = {}) {
       ''
     ).trim();
 
-    // ── Comandos (!estado, !log...) — se aceptan también si los envías tú ────
+    // ── Comandos (!estado, !log...) — solo desde "Mensajes a ti mismo" ───────
+    // En el grupo se ignoran en silencio (el log expone nombres de tus grupos).
     // Las respuestas del bot nunca empiezan por "!", así que no hay bucles.
     if (!isImage && parseCommand(body)) {
+      if (!isSelfChat && !testMode) {
+        console.log(`[cmd] 🚫 Comando ignorado en el grupo: ${body.slice(0, 30)}`);
+        return;
+      }
       if (markProcessed(key.id)) await handleCommand(sock, chatId, body, msg, { testMode });
       return;
     }

@@ -98,7 +98,7 @@ La primera vez mostrará un **código QR** en la terminal. Escanéalo desde What
 
 ## Monitorización desde WhatsApp
 
-Escribe estos comandos en el grupo vigilado o en tu chat "Mensajes a ti mismo":
+Escribe estos comandos en tu chat "Mensajes a ti mismo" (en el grupo se ignoran, para no exponer el log a los demás miembros):
 
 | Comando | Qué hace |
 |---|---|

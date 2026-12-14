@@ -65,7 +65,7 @@ Invoke-RestMethod -Uri http://localhost:3099/test -Method POST `
 
 ## Comandos de WhatsApp
 
-`!estado`, `!log [N]`, `!errores [N]`, `!ayuda` — en el grupo o en "Mensajes a ti mismo". Se aceptan aunque los envíe la propia cuenta del bot (`fromMe`).
+`!estado`, `!log [N]`, `!errores [N]`, `!ayuda` — solo en "Mensajes a ti mismo" (en el grupo se ignoran, porque el log expone los nombres de otros grupos). El servidor de pruebas (`TEST_PORT`) también los acepta.
 
 ## Reglas de extracción de eventos (prompt)
 
