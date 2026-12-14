@@ -820,8 +820,16 @@ async function handleMessage(sock, msg, { testMode = false } = {}) {
     let eventData = null;
 
     if (isImage) {
-      const buffer = await downloadMediaMessage(msg, 'buffer', {}).catch(() => null);
-      if (!buffer) { console.log('[bot] ⚠️  No se pudo descargar la imagen.\n'); return; }
+      // reuploadRequest: si la imagen ya no está en el servidor de WhatsApp
+      // (p. ej. un cartel reenviado antiguo), pide al móvil que la vuelva a subir.
+      const buffer = await downloadMediaMessage(msg, 'buffer', {}, {
+        logger:          pino({ level: 'silent' }),
+        reuploadRequest: sock.updateMediaMessage,
+      }).catch(err => {
+        console.log(`[bot] ⚠️  No se pudo descargar la imagen: ${err.message}`);
+        return null;
+      });
+      if (!buffer) return;
       const mimetype = waMessage.imageMessage.mimetype || 'image/jpeg';
       const media    = { data: buffer.toString('base64'), mimetype };
       eventData = await parseImageWithGroq(media, body);
