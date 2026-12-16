@@ -81,7 +81,9 @@ Los valores por defecto de abajo son configurables con `!config`. Las horas se c
 - Ciudad por defecto si no se menciona: **León**
 - Hora por defecto si no se indica: **21:00**
 - Horas sin AM/PM → siempre de noche (ej: "10" = 22:00, "9" = 21:00)
-- Giras con varias ciudades → extraer solo la fecha de León; si no hay, devolver `null`
+- Giras con varias ciudades → extraer solo la fecha de León
+- Gira que no pasa por León → Groq devuelve `{"tour": true, "dates": [[fecha, ciudad, recinto, hora], ...]}`; `interpretParsed()` lo convierte en `{ type: 'tour' }`, el bot pregunta qué fechas añadir (`askTour` / `handleTourReply`, pendiente guardado como `{ tour }` en `pendingConfirmations`) y agenda las elegidas sin otra confirmación
+- `GROQ_MAX_TOKENS` (450) está limitado por el OTPM de 1000 del tier gratuito de Groq: no subirlo sin cambiar de tier
 - Duración por defecto: **2 horas**
 - Eventos creados con prefijo `[IA]` en el título
 

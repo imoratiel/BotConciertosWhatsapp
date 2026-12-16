@@ -35,6 +35,7 @@ La confirmación pendiente caduca a los **5 minutos** (`!config caducidad`); pas
 Los valores en negrita se pueden cambiar por WhatsApp con `!config` (ver [Configuración desde WhatsApp](#configuración-desde-whatsapp)).
 
 - Si el cartel es de gira con varias ciudades, se extrae **solo la fecha de León** (`ciudad`)
+- Si la gira **no pasa por León**, el bot lista sus fechas y pregunta si quieres añadir alguna. Responde con la ciudad o el número (varias a la vez: _1 y 3_, _Valencia y Oviedo_), o *no*. Las fechas elegidas se agendan directamente, sin otra confirmación
 - Si no aparece ninguna ciudad, se asume que el evento es en **León** (`ciudad`)
 - Si no hay hora, se usa **21:00** por defecto (`hora`)
 - Las horas sin AM/PM se interpretan siempre como noche (ej: "10" → 22:00)

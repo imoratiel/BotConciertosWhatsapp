@@ -40,10 +40,10 @@ const TIMEZONE    = process.env.TIMEZONE            || 'Europe/Madrid';
 const GROUP_ID    = process.env.WHATSAPP_GROUP_ID   || '';
 const CALENDAR_ID = process.env.GOOGLE_CALENDAR_ID  || 'primary';
 const GROQ_API_KEY = process.env.GROQ_API_KEY       || '';
-// Tope de tokens de salida por llamada. La respuesta es un JSON corto (~80 tokens).
+// Tope de tokens de salida por llamada. Un evento son ~80 tokens; una gira de 15 fechas ~350.
 // El tier gratuito de Groq limita a 1000 tokens de salida POR MINUTO (OTPM) y rechaza
-// con 429 cualquier petición con max_tokens mayor; 300 deja margen para ~3 llamadas/min.
-const GROQ_MAX_TOKENS = 300;
+// con 429 cualquier petición con max_tokens mayor; 450 permite ~2 llamadas/min.
+const GROQ_MAX_TOKENS = 450;
 // URL de ping para un monitor externo (p. ej. healthchecks.io). Opcional.
 const HEALTHCHECK_URL   = process.env.HEALTHCHECK_URL   || '';
 
@@ -347,7 +347,10 @@ function concertPrompt(todayStr, extra = '') {
     `- Sin hora de inicio → usa "${cfg('hora')}"\n` +
     `- Las horas SIN indicador AM/PM son SIEMPRE de noche: "10" = "22:00", "9" = "21:00", "11" = "23:00", "8" = "20:00". Los conciertos nunca son de mañana.\n` +
     `- Si el cartel no menciona ninguna ciudad, asume que el evento es en ${cfg('ciudad')}.\n` +
-    `- Si el cartel es de gira con varias ciudades y fechas, extrae ÚNICAMENTE la fecha y recinto de ${cfg('ciudad')}. Si no hay ninguna fecha para ${cfg('ciudad')}, responde null.`
+    `- Fechas sin año → la próxima vez que caigan a partir de hoy.\n` +
+    `- Si es una gira con varias ciudades y una de las fechas es en ${cfg('ciudad')}, extrae ÚNICAMENTE la fecha y recinto de ${cfg('ciudad')} con el JSON anterior.\n` +
+    `- Si es una gira que NO pasa por ${cfg('ciudad')}, responde ÚNICAMENTE con este JSON compacto, con las fechas en orden (máximo 15):\n` +
+    `{"tour": true, "artist": "Nombre del artista", "summary": "Artista — Nombre del tour", "dates": [["YYYY-MM-DD", "Ciudad", "Recinto o null", "HH:MM o null"]]}`
   );
 }
 
@@ -378,6 +381,110 @@ function buildEventFromJson(parsed, description) {
     endDateTime:   toLocalISOString(endDate),
     venue:         venue || null,
   };
+}
+
+/** Convierte la respuesta de Groq en un evento o, si es una gira sin fecha en la ciudad, en { type: 'tour' }. */
+function interpretParsed(parsed, description) {
+  if (parsed?.tour && Array.isArray(parsed.dates)) {
+    const dates = parsed.dates
+      .map(d => Array.isArray(d) ? { date: d[0], city: d[1], venue: d[2], time: d[3] } : d)
+      .filter(d => d && isSet(d.city) && /^\d{4}-\d{2}-\d{2}$/.test(d.date || ''))
+      .slice(0, 15);
+    if (!dates.length) return null;
+    return {
+      type:        'tour',
+      artist:      parsed.artist || null,
+      summary:     parsed.summary || parsed.artist || 'Concierto',
+      description,
+      dates,
+    };
+  }
+  return buildEventFromJson(parsed, description);
+}
+
+function tourDateToEvent(tour, d) {
+  return buildEventFromJson(
+    { artist: tour.artist, summary: tour.summary, venue: d.venue, city: d.city, date: d.date, time: d.time },
+    tour.description
+  );
+}
+
+function formatShortDate(dateStr) {
+  return new Date(`${dateStr}T12:00:00Z`).toLocaleDateString('es-ES', {
+    weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC',
+  });
+}
+
+function formatTourQuestion(tour) {
+  const lines = [
+    `🎸 *${tour.summary}*`,
+    `Es una gira que no pasa por ${cfg('ciudad')}, pero tiene estas fechas:`,
+    ``,
+    ...tour.dates.map((d, i) =>
+      `${i + 1}. ${formatShortDate(d.date)} — *${d.city}*${isSet(d.venue) ? ` (${d.venue})` : ''}`),
+    ``,
+    `¿Quieres añadir alguna al calendario? Responde con la ciudad o el número (puedes poner varias, p. ej. _1 y 3_), o *no*.`,
+  ];
+  return lines.join('\n');
+}
+
+const normalizeText = (s) => stripAccents(String(s || '').toLowerCase()).replace(/[^a-z0-9ñ]+/g, ' ').trim();
+
+/** Fechas de la gira que el usuario ha elegido por número o por nombre de ciudad. */
+function matchTourDates(replyText, dates) {
+  const text   = normalizeText(replyText);
+  const tokens = new Set(text.split(' '));
+  const picked = new Set();
+  for (const n of text.match(/\b\d{1,2}\b/g) || []) {
+    const i = Number(n) - 1;
+    if (i >= 0 && i < dates.length) picked.add(i);
+  }
+  dates.forEach((d, i) => {
+    const city = normalizeText(d.city);
+    if (!city) return;
+    // Ciudad completa en el texto, o alguna palabra significativa ("hospitalet" para "L'Hospitalet")
+    if (` ${text} `.includes(` ${city} `) || city.split(' ').some(w => w.length >= 4 && tokens.has(w))) picked.add(i);
+  });
+  return [...picked].sort((a, b) => a - b).map(i => dates[i]);
+}
+
+async function handleTourReply(sock, chatId, replyText, pending, quotedMsg) {
+  const { tour } = pending;
+  const normalized = normalizeText(replyText);
+  const reply = async (text) => {
+    await humanDelay(1, 3);
+    await sock.sendMessage(chatId, { text }, { quoted: quotedMsg }).catch(() => {});
+  };
+
+  if (['no', 'n', 'cancelar', 'cancel', 'ninguna', 'nada'].includes(normalized)) {
+    pendingConfirmations.delete(chatId);
+    console.log('[bot] ❌ Gira descartada por el usuario.');
+    return reply('👍 Vale, no añado ninguna fecha.');
+  }
+
+  const chosen = matchTourDates(replyText, tour.dates);
+
+  if (!chosen.length) {
+    pending.expiresAt = Date.now() + confirmationTtlMs(); // seguir esperando
+    if (['si', 's', 'yes', 'y', 'vale', 'ok'].includes(normalized)) {
+      return reply('¿Cuál? Responde con la ciudad o el número de la lista.');
+    }
+    return reply('❓ No reconozco esa ciudad. Responde con una de la lista (o su número), o *no*.');
+  }
+
+  pendingConfirmations.delete(chatId);
+  console.log(`[bot] 👍 Gira: elegidas ${chosen.map(d => d.city).join(', ')}`);
+  for (const d of chosen) {
+    await createAndAnnounce(sock, chatId, tourDateToEvent(tour, d), quotedMsg);
+  }
+}
+
+/** Guarda la gira como pendiente y pregunta qué fechas añadir. */
+async function askTour(sock, chatId, tour, quotedMsg, { minDelay, maxDelay } = {}) {
+  pendingConfirmations.set(chatId, { tour, expiresAt: Date.now() + confirmationTtlMs() });
+  console.log(`[bot] 🎸 Gira sin fecha en ${cfg('ciudad')}: ${tour.summary} (${tour.dates.length} fechas)`);
+  await humanDelay(minDelay, maxDelay);
+  await sock.sendMessage(chatId, { text: formatTourQuestion(tour) }, { quoted: quotedMsg }).catch(() => {});
 }
 
 function formatEventForConfirmation(eventData) {
@@ -426,6 +533,8 @@ async function createAndAnnounce(sock, chatId, eventData, quotedMsg, { minDelay 
 }
 
 async function handleConfirmationReply(sock, chatId, replyText, pending, quotedMsg) {
+  if (pending.tour) return handleTourReply(sock, chatId, replyText, pending, quotedMsg);
+
   const normalized = replyText.toLowerCase().trim();
 
   if (['sí', 'si', 'yes', 's', 'y'].includes(normalized)) {
@@ -443,7 +552,9 @@ async function handleConfirmationReply(sock, chatId, replyText, pending, quotedM
     // Tratar como corrección: re-parsear con Groq
     console.log('[bot] ✏️  Procesando corrección del usuario...');
     const correctedEvent = await parseTextWithGroq(replyText);
-    if (correctedEvent) {
+    if (correctedEvent?.type === 'tour') {
+      await askTour(sock, chatId, correctedEvent, quotedMsg, { minDelay: 1, maxDelay: 3 });
+    } else if (correctedEvent) {
       pendingConfirmations.set(chatId, { eventData: correctedEvent, expiresAt: Date.now() + confirmationTtlMs() });
       const confirmMsg = `✏️ He actualizado los datos:\n\n${formatEventForConfirmation(correctedEvent)}`;
       await humanDelay(1, 3);
@@ -533,7 +644,7 @@ async function parseImageWithGroq(media, captionText = '') {
 
   if (!parsed) return null; // no es un cartel de concierto (no es un error)
 
-  const result = buildEventFromJson(
+  const result = interpretParsed(
     parsed,
     `Agendado desde cartel de WhatsApp.${captionText ? `\n\nPie de foto: "${captionText}"` : ''}`
   );
@@ -567,7 +678,7 @@ async function parseTextWithGroq(text) {
   try {
     const parsed = parseGroqResponse(rawText);
     if (!parsed) return null;
-    return buildEventFromJson(parsed, `Agendado automáticamente desde WhatsApp.\n\nMensaje original:\n"${text.slice(0, 500)}"`);
+    return interpretParsed(parsed, `Agendado automáticamente desde WhatsApp.\n\nMensaje original:\n"${text.slice(0, 500)}"`);
   } catch {
     console.warn('[groq] ⚠️  Respuesta no parseable, ignorando mensaje.');
     return null;
@@ -1099,6 +1210,12 @@ async function handleMessage(sock, msg, { testMode = false } = {}) {
     botState.eventsDetected++;
     botState.lastEventAt = Date.now();
 
+    // ── Gira que no pasa por la ciudad configurada: preguntar qué fecha añadir ─
+    if (eventData.type === 'tour') {
+      await askTour(sock, chatId, eventData, msg);
+      return;
+    }
+
     // ── Comprobar duplicado antes de pedir confirmación ───────────────────────
     const existing = await isDuplicateEvent(eventData.summary, eventData.startDateTime, eventData.artist);
     if (existing) {
@@ -1278,13 +1395,16 @@ if (process.env.TEST_PORT) {
       // Endpoint auxiliar: muestra confirmaciones pendientes
       const state = {};
       for (const [chatId, p] of pendingConfirmations.entries()) {
-        state[chatId] = {
-          summary:   p.eventData.summary,
-          date:      p.eventData.startDateTime.slice(0, 10),
-          time:      p.eventData.startDateTime.slice(11, 16),
-          venue:     p.eventData.venue,
-          expiresIn: Math.round((p.expiresAt - Date.now()) / 1000) + 's',
-        };
+        const expiresIn = Math.round((p.expiresAt - Date.now()) / 1000) + 's';
+        state[chatId] = p.tour
+          ? { tour: p.tour.summary, dates: p.tour.dates, expiresIn }
+          : {
+              summary: p.eventData.summary,
+              date:    p.eventData.startDateTime.slice(0, 10),
+              time:    p.eventData.startDateTime.slice(11, 16),
+              venue:   p.eventData.venue,
+              expiresIn,
+            };
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ pending: state }, null, 2));
