@@ -53,6 +53,8 @@ const HEALTHCHECK_URL   = process.env.HEALTHCHECK_URL   || '';
 
 const CONFIG_FILE = path.join(__dirname, 'runtime_config.json');
 
+const stripAccents = (s) => s.normalize('NFD').replace(/[̀-ͯ]/g, '');
+
 function parseBool(v) {
   const s = String(v).trim().toLowerCase();
   if (['on', 'si', 'sí', 'true', '1', 'yes', 'activo', 'activar'].includes(s))      return true;
@@ -103,6 +105,16 @@ const CONFIG_DEFS = {
   caducidad: {
     env: 'CONFIRMATION_TTL_MIN', def: 5, unit: 'min', desc: 'Minutos que espera una confirmación',
     parse: parseNumber(1, 120, 'minutos'),
+  },
+  respuestas: {
+    env: 'IGNORED_REPLIES', def: 'carteles',
+    desc: 'Contestar cuando no detecta concierto: todo | carteles (solo imágenes y links en el grupo) | no',
+    parse: (v) => {
+      const s = stripAccents(String(v).trim().toLowerCase());
+      if (['todo', 'carteles', 'no'].includes(s)) return s;
+      if (['off', 'nada', 'ninguno'].includes(s)) return 'no';
+      throw new Error('usa *todo*, *carteles* o *no*');
+    },
   },
   confirmar: {
     env: 'REQUIRE_CONFIRMATION', def: true, desc: 'Pedir confirmación antes de agendar (off = agenda directamente)',
@@ -935,7 +947,6 @@ const COMMANDS = {
   config:  'config', configuracion: 'config', ajustes: 'config',
 };
 
-const stripAccents = (s) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
 
 /** Devuelve { cmd, rawCmd, rawArg, args } si el texto es un comando conocido, o null.
  *  args = todo lo que va detrás del comando (puede tener espacios). */
@@ -1108,7 +1119,59 @@ function markProcessed(msgId) {
   return true;
 }
 
+// ─── Respuestas cuando no hay concierto (o algo falla) ────────────────────────
+
+const FUNNY_REPLIES = {
+  imagen: [
+    '🤔 Bonita imagen, pero no veo ningún concierto ahí.',
+    '🖼️ He mirado el cartel con lupa y no encuentro ni grupo ni fecha. ¿Seguro que es un concierto?',
+    '🎨 Esto lo cuelgo en el salón, pero en el calendario no.',
+    '👀 Si ahí hay un concierto, está muy bien escondido.',
+  ],
+  link: [
+    '🔗 Me he leído la página entera y no he encontrado ningún concierto. Ni uno.',
+    '🕵️ He seguido el enlace y por ahí no suena nada de música.',
+    '📄 Mucho texto, cero conciertos. ¿Me pasas el cartel?',
+  ],
+  texto: [
+    '🤷 No sé qué quieres que haga con eso.',
+    '🎵 No me suena a concierto… y eso que tengo buen oído.',
+    '🤔 ¿Eso es un concierto? Porque a mí no me lo parece.',
+    '📅 No encuentro nada que apuntar. Prueba con grupo, fecha y sitio.',
+  ],
+  descarga: [
+    '📵 No he podido descargar la imagen. ¿Me la mandas otra vez?',
+    '🖼️💨 La imagen se me ha escapado. Prueba a enviarla de nuevo (mejor que reenviarla).',
+  ],
+  saturado: [
+    '😮‍💨 Voy sin aliento: demasiados carteles seguidos. Mándamelo otra vez en un minuto.',
+    '🧠🔥 Se me ha recalentado el cerebro. Dame un minuto y vuelve a enviarlo.',
+  ],
+  error: [
+    '💥 Algo ha petado mientras lo procesaba. Prueba otra vez en un rato.',
+    '🤕 Me he tropezado con este mensaje. Inténtalo de nuevo más tarde.',
+  ],
+};
+
+/** ¿Contestar cuando un mensaje de este tipo no da concierto? (config "respuestas") */
+function shouldReplyIgnored(kind, isSelfChat) {
+  const mode = cfg('respuestas');
+  if (mode === 'no') return false;
+  if (isSelfChat || mode === 'todo') return true;
+  return kind !== 'texto'; // "carteles": en el grupo, solo imágenes y links
+}
+
+async function replyFunny(ctx, category) {
+  if (!ctx || !shouldReplyIgnored(ctx.kind, ctx.isSelfChat)) return;
+  const options = FUNNY_REPLIES[category];
+  const text = options[Math.floor(Math.random() * options.length)];
+  console.log(`[bot] 💬 Respuesta "${category}": ${text}`);
+  await humanDelay(2, 5);
+  await ctx.sock.sendMessage(ctx.chatId, { text }, { quoted: ctx.msg }).catch(() => {});
+}
+
 async function handleMessage(sock, msg, { testMode = false } = {}) {
+  let ctx = null; // datos para contestar si algo falla
   try {
     const { key, message: waMessage, pushName } = msg;
 
@@ -1146,6 +1209,9 @@ async function handleMessage(sock, msg, { testMode = false } = {}) {
       return;
     }
 
+    // Stickers, audios, reacciones, ediciones...: nada que analizar
+    if (!isImage && !body) return;
+
     // En "Mensajes a ti mismo" también se procesan carteles/textos (útil para probar).
     // Los mensajes tuyos (fromMe) se procesan: las respuestas del bot ya se filtraron arriba.
 
@@ -1159,6 +1225,8 @@ async function handleMessage(sock, msg, { testMode = false } = {}) {
     const typeLabel  = isImage ? '🖼️  imagen' : (urls.length ? '🔗 link' : '📝 texto');
 
     console.log(`\n[bot] 📨 ${senderName} | ${typeLabel} | "${body.slice(0, 60)}"`);
+
+    ctx = { sock, chatId, msg, isSelfChat, kind: isImage ? 'imagen' : (urls.length ? 'link' : 'texto') };
 
     // ── Comprobar si hay una confirmación pendiente ───────────────────────────
     const pending = pendingConfirmations.get(chatId);
@@ -1185,7 +1253,7 @@ async function handleMessage(sock, msg, { testMode = false } = {}) {
         console.log(`[bot] ⚠️  No se pudo descargar la imagen: ${err.message}`);
         return null;
       });
-      if (!buffer) return;
+      if (!buffer) { await replyFunny(ctx, 'descarga'); return; }
       const mimetype = waMessage.imageMessage.mimetype || 'image/jpeg';
       const media    = { data: buffer.toString('base64'), mimetype };
       eventData = await parseImageWithGroq(media, body);
@@ -1199,11 +1267,12 @@ async function handleMessage(sock, msg, { testMode = false } = {}) {
       eventData = await parseTextWithGroq(contextText);
 
     } else {
-      eventData = await parseTextWithGroq(body || '');
+      eventData = await parseTextWithGroq(body);
     }
 
     if (!eventData) {
-      console.log('[bot] ℹ️  No es un anuncio de concierto. Ignorando.\n');
+      console.log('[bot] ℹ️  No es un anuncio de concierto.');
+      await replyFunny(ctx, ctx.kind);
       return;
     }
 
@@ -1245,6 +1314,7 @@ async function handleMessage(sock, msg, { testMode = false } = {}) {
 
   } catch (err) {
     recordError('Procesando mensaje', err);
+    await replyFunny(ctx, err?.status === 429 ? 'saturado' : 'error');
   }
 }
 

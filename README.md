@@ -30,6 +30,16 @@ Por defecto el bot no agenda nada sin confirmación (se puede desactivar con `!c
 
 La confirmación pendiente caduca a los **5 minutos** (`!config caducidad`); pasado ese tiempo, el siguiente mensaje se procesa como uno nuevo. Solo hay una confirmación pendiente por chat (se guarda en memoria y se pierde si el bot se reinicia).
 
+### Cuando no hay concierto
+
+Si un mensaje no parece un concierto, o algo falla (imagen que no se descarga, Groq saturado, error), el bot contesta con una frase al azar ("🤔 Bonita imagen, pero no veo ningún concierto ahí."). Según `!config respuestas`:
+
+- `carteles` (por defecto): en el grupo solo contesta a imágenes y links; a los textos normales no, para no responder a cada conversación. En "Mensajes a ti mismo" contesta siempre.
+- `todo`: contesta también a los textos del grupo.
+- `no`: no contesta nunca (como antes).
+
+Los stickers, audios y reacciones se ignoran sin consultar a la IA.
+
 ### Reglas de extracción
 
 Los valores en negrita se pueden cambiar por WhatsApp con `!config` (ver [Configuración desde WhatsApp](#configuración-desde-whatsapp)).
@@ -90,6 +100,7 @@ Las variables de `GROQ_TEXT_MODEL` a `REQUIRE_CONFIRMATION` también se pueden c
 | `DEFAULT_DURATION_HOURS` | Duración del evento sin hora de fin | `2` |
 | `CONFIRMATION_TTL_MIN` | Minutos que espera una confirmación | `5` |
 | `REQUIRE_CONFIRMATION` | Pedir confirmación antes de agendar | `true` |
+| `IGNORED_REPLIES` | Contestar si no detecta concierto: `todo`, `carteles` o `no` | `carteles` |
 | `TEST_PORT` | Puerto para servidor HTTP de pruebas | — |
 
 #### Obtener el ID del grupo de WhatsApp
@@ -142,6 +153,7 @@ Sin tocar el `.env` ni redesplegar, desde "Mensajes a ti mismo":
 | `avisos` | `on` / `off` | on | `ADMIN_NOTIFY` |
 | `caducidad` | minutos, de 1 a 120 | 5 | `CONFIRMATION_TTL_MIN` |
 | `confirmar` | `on` / `off` (off = agenda directamente) | on | `REQUIRE_CONFIRMATION` |
+| `respuestas` | `todo` / `carteles` / `no` — si contesta cuando no detecta concierto (ver abajo) | carteles | `IGNORED_REPLIES` |
 
 Los cambios se guardan en `runtime_config.json` (en Docker, en el volumen `/data`), así que se mantienen al reiniciar y al redesplegar. El ID del grupo, el calendario y las claves **no** se pueden cambiar por WhatsApp.
 

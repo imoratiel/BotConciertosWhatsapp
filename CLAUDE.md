@@ -40,6 +40,7 @@ Bot de Node.js que escucha un grupo de WhatsApp y agenda automáticamente concie
 | `DEFAULT_DURATION_HOURS` | Duración sin hora de fin | `2` |
 | `CONFIRMATION_TTL_MIN` | Minutos que espera una confirmación | `5` |
 | `REQUIRE_CONFIRMATION` | Pedir confirmación antes de agendar | `true` |
+| `IGNORED_REPLIES` | Contestar si no hay concierto: `todo` / `carteles` / `no` | `carteles` |
 | `TEST_PORT` | Puerto para servidor HTTP de pruebas (opcional) | — |
 
 
@@ -72,7 +73,7 @@ Invoke-RestMethod -Uri http://localhost:3099/test -Method POST `
 
 `!estado`, `!log [N]`, `!errores [N]`, `!config`, `!ayuda` — solo en "Mensajes a ti mismo" (en el grupo se ignoran, porque el log expone los nombres de otros grupos). El servidor de pruebas (`TEST_PORT`) también los acepta.
 
-`!config [param] [valor]` / `!config reset <param>` cambia en caliente los parámetros de `CONFIG_DEFS` (ciudad, hora, duracion, modelo_texto, modelo_vision, avisos, caducidad, confirmar). Se leen siempre con `cfg(key)`; prioridad: `runtime_config.json` (WhatsApp) > `.env` > defecto. En Docker, `entrypoint.sh` enlaza `runtime_config.json` al volumen `/data`.
+`!config [param] [valor]` / `!config reset <param>` cambia en caliente los parámetros de `CONFIG_DEFS` (ciudad, hora, duracion, modelo_texto, modelo_vision, avisos, caducidad, confirmar, respuestas). Se leen siempre con `cfg(key)`; prioridad: `runtime_config.json` (WhatsApp) > `.env` > defecto. En Docker, `entrypoint.sh` enlaza `runtime_config.json` al volumen `/data`.
 
 ## Reglas de extracción de eventos (prompt)
 
@@ -86,6 +87,7 @@ Los valores por defecto de abajo son configurables con `!config`. Las horas se c
 - `GROQ_MAX_TOKENS` (450) está limitado por el OTPM de 1000 del tier gratuito de Groq: no subirlo sin cambiar de tier
 - Duración por defecto: **2 horas**
 - Eventos creados con prefijo `[IA]` en el título
+- Si no hay concierto o algo falla, `replyFunny(ctx, categoría)` contesta con una frase al azar de `FUNNY_REPLIES` (imagen, link, texto, descarga, saturado, error), según `shouldReplyIgnored()` y `cfg('respuestas')`
 
 ## Requisitos previos
 
